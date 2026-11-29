@@ -347,12 +347,12 @@ export async function renderProject(container, id, { setTitle }) {
   function planTable(items, withResult) {
     const statusBadge = it => {
       if (withResult) {
-        return { created: '<span class="badge badge-success">作成した</span>', updated: '<span class="badge badge-success">新しい版を反映</span>', skipped: '<span class="badge badge-muted">既存のため触らず</span>', manual: '<span class="badge badge-warn">手作業</span>', error: '<span class="badge badge-danger">失敗</span>' }[it.result] || '';
+        return { created: '<span class="badge badge-success">作成した</span>', updated: it.type === 'dataTable' ? '<span class="badge badge-success">不足の行を追加</span>' : '<span class="badge badge-success">新しい版を反映</span>', skipped: '<span class="badge badge-muted">既存のため触らず</span>', manual: '<span class="badge badge-warn">手作業</span>', error: '<span class="badge badge-danger">失敗</span>' }[it.result] || '';
       }
-      return { create: '<span class="badge badge-accent">作成する</span>', update: '<span class="badge badge-accent">新しい版を反映</span>', exists: '<span class="badge badge-muted">既存(触らない)</span>', manual: '<span class="badge badge-warn">手作業</span>', error: '<span class="badge badge-danger">実行しない</span>' }[it.status] || '';
+      return { create: '<span class="badge badge-accent">作成する</span>', update: it.type === 'dataTable' ? '<span class="badge badge-accent">不足の行を追加</span>' : '<span class="badge badge-accent">新しい版を反映</span>', exists: '<span class="badge badge-muted">既存(触らない)</span>', manual: '<span class="badge badge-warn">手作業</span>', error: '<span class="badge badge-danger">実行しない</span>' }[it.status] || '';
     };
     return `<table class="table"><thead><tr><th>種類</th><th>名前</th><th>${withResult ? '結果' : '計画'}</th><th>補足</th></tr></thead><tbody>
-      ${items.map(it => `<tr><td>${escapeHtml(TYPE_LABEL[it.type])}</td><td>${escapeHtml(it.name)}</td><td>${statusBadge(it)}</td><td class="small ${it.error ? 'fail' : 'muted'}">${escapeHtml(it.error || '')}</td></tr>`).join('')}
+      ${items.map(it => `<tr><td>${escapeHtml(TYPE_LABEL[it.type])}</td><td>${escapeHtml(it.name)}</td><td>${statusBadge(it)}</td><td class="small ${it.error ? 'fail' : 'muted'}">${escapeHtml(it.error || it.note || '')}</td></tr>`).join('')}
     </tbody></table>`;
   }
 
@@ -428,7 +428,8 @@ export async function renderProject(container, id, { setTitle }) {
       planBtn.disabled = true;
       setBusy(true);
       try {
-        const knownIds = new Set(project.builds.flatMap(x => x.items.map(i => i.id)).filter(Boolean));
+        // このアプリが作った(または作ろうとして途中で失敗した)もののIDだけ。既存として触らなかったもののIDは含めない
+        const knownIds = new Set(project.builds.flatMap(x => x.items.filter(i => i.status === 'create' || i.status === 'update').map(i => i.id)).filter(Boolean));
         const items = await buildPlan(v.spec, msg => { if (alive) planArea.innerHTML = `<p>${spinnerHtml(msg)}</p>`; }, knownIds);
         if (!alive) return;
         plan = items;
@@ -449,11 +450,11 @@ export async function renderProject(container, id, { setTitle }) {
       const items = plan.map(i => ({ ...i }));
       const spec = v.spec;
       const targets = items.filter(i => i.status === 'create' || i.status === 'update');
-      const updates = targets.filter(t => t.status === 'update');
+      const updates = targets.filter(t => t.status === 'update' && t.type !== 'dataTable');
       const ok = await confirmDialog({
         title: `Genesys Cloudに${targets.length}件を構築します`,
         bodyHtml: `<p>接続先: <strong>${escapeHtml(gc.region)}</strong> / 設計書 v${v.version}</p>
-          <ul class="confirm-list">${targets.map(t => `<li>${t.status === 'update' ? '<strong>[新しい版]</strong> ' : ''}${escapeHtml(TYPE_LABEL[t.type])}「${escapeHtml(t.name)}」</li>`).join('')}</ul>
+          <ul class="confirm-list">${targets.map(t => `<li>${t.status === 'update' ? (t.type === 'dataTable' ? '<strong>[行を追加]</strong> ' : '<strong>[新しい版]</strong> ') : ''}${escapeHtml(TYPE_LABEL[t.type])}「${escapeHtml(t.name)}」</li>`).join('')}</ul>
           ${updates.length ? `<p class="note warn">「新しい版」の${updates.length}件は、このアプリが前に作ったものを設計書どおりに更新します(フロー・AVAは過去の版が残り、Genesys Cloudの画面で戻せます)。電話番号の割り当てを変えると、すぐに着信の流れが変わります。</p>` : ''}
           <p class="muted small">他で作られた設定は変更しません。作成したものはこのアプリからは削除できません(Genesys Cloudの管理画面で削除します)。</p>`,
         okLabel: `${targets.length}件を構築する`,
