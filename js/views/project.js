@@ -4,7 +4,7 @@ import { chat, extractJson, configuredProviders, PROVIDERS, modelFor } from '../
 import { getAuthState, onAuthChange } from '../core/genesysAuth.js';
 import { escapeHtml, spinnerHtml, formatDateTime, toast, confirmDialog, setRunState, renderRichText, newId, downloadJson } from '../core/ui.js';
 import { setBusy, navigate, hooks } from '../core/appState.js';
-import { normalizeSpec, lintSpec, diffSpecs, simulateCall, DAY_LABEL } from '../sdd/spec.js';
+import { normalizeSpec, hasSpecContent, lintSpec, diffSpecs, simulateCall, DAY_LABEL } from '../sdd/spec.js';
 import { hearingSystem, specSystem, testCaseSystem, evaluateSystem, avaScenarioSystem, avaUserSimSystem, avaJudgeSystem } from '../sdd/prompts.js';
 import { buildPlan, executePlan, verifyPlan, TYPE_LABEL } from '../sdd/builder.js';
 import { loadAvaGuide, needsAvaKnowledge, SKILLS } from '../sdd/skills.js';
@@ -190,7 +190,9 @@ export async function renderProject(container, id, { setTitle }) {
       const reply = await withAi(toSpecBtn, '設計書を作成中…', async () => ask(specSystem(project, latest()?.spec, await designExtras(latest()?.spec)), convo));
       if (!reply || !alive) return;
       try {
-        project.draftSpec = { spec: normalizeSpec(extractJson(reply)), at: Date.now(), provider: project.provider };
+        const spec = normalizeSpec(extractJson(reply, '設計書'));
+        if (!hasSpecContent(spec)) throw new Error('AIの返答が設計書の形になっていませんでした(業務名・営業時間・キュー・未定事項などが1つもありません)。もう一度「設計書を作成」を押してください。');
+        project.draftSpec = { spec, at: Date.now(), provider: project.provider };
         await save();
         go('design');
       } catch (e) {
@@ -575,7 +577,7 @@ export async function renderProject(container, id, { setTitle }) {
         ask(testCaseSystem(), [{ role: 'user', content: `今日は${new Date().toISOString().slice(0, 10)}です。次の設計書のテストシナリオを作ってください。\n\`\`\`json\n${JSON.stringify(v.spec, null, 2)}\n\`\`\`` }]));
       if (!reply || !alive) return;
       try {
-        const list = extractJson(reply)?.cases;
+        const list = extractJson(reply, 'テストシナリオ')?.cases;
         if (!Array.isArray(list) || !list.length) throw new Error('AIの返答にシナリオが含まれていませんでした。もう一度お試しください。');
         project.testCases = list.map(x => ({
           id: newId('tc'), title: String(x.title || ''), date: String(x.date || ''), time: String(x.time || ''),
@@ -617,7 +619,7 @@ export async function renderProject(container, id, { setTitle }) {
             <p class="small muted">AIがお客様役になってシナリオごとに会話し、期待どおりかを採点します(genesys-ava-skills の評価の考え方)。</p>
             ${sc.length ? `<table class="table"><thead><tr><th>シナリオ</th><th>判定</th></tr></thead><tbody>${sc.map(x => `<tr><td><details><summary>${escapeHtml(x.title)}</summary>
               <p class="small muted">期待: ${escapeHtml(x.expected)}</p>${(x.transcript || []).map(m => `<p class="small"><strong>${m.who === 'user' ? 'お客様' : 'AVA'}:</strong> ${escapeHtml(m.text)}</p>`).join('')}</details></td>
-              <td class="small ${x.pass === true ? 'success' : x.pass === false ? 'fail' : 'muted'}">${x.pass === true ? '✓ 合格' : x.pass === false ? '✕ 不合格' : '未実施'}<br>${escapeHtml(x.reason || '')}</td></tr>`).join('')}</tbody></table>` : ''}
+              <td class="small ${x.pass === true ? 'success' : x.pass === false ? 'fail' : 'muted'}">${x.pass === true ? '✓ 合格' : x.pass === false ? '✕ 不合格' : x.reason ? '未判定' : '未実施'}<br>${escapeHtml(x.reason || '')}</td></tr>`).join('')}</tbody></table>` : ''}
             <div class="bulk-run">
               <button type="button" class="btn btn-ghost" data-gen>シナリオを作成${sc.length ? '(置き換え)' : ''}</button>
               <button type="button" class="btn btn-primary" data-run>自動テストを実行</button>
@@ -675,7 +677,13 @@ export async function renderProject(container, id, { setTitle }) {
       genBtn.addEventListener('click', async () => {
         const reply = await withAi(genBtn, 'シナリオを作成中…', () => ask(avaScenarioSystem(), [{ role: 'user', content: `次のAVAのテストシナリオを5件前後作ってください。\n\`\`\`json\n${JSON.stringify(specAva, null, 2)}\n\`\`\`` }]));
         if (!reply || !alive) return;
-        const list = extractJson(reply)?.scenarios;
+        let list;
+        try {
+          list = extractJson(reply, 'AVAのテストシナリオ')?.scenarios;
+        } catch (e) {
+          toast(e.message, 'error');
+          return;
+        }
         if (!Array.isArray(list) || !list.length) { toast('AIの返答にシナリオが含まれていませんでした。もう一度お試しください。', 'error'); return; }
         project.avaTests[a.name] = { version: a.version, scenarios: list.map(x => ({ title: String(x.title || ''), persona: String(x.persona || ''), goal: String(x.goal || ''), expected: String(x.expected || ''), pass: null })) };
         await save();
@@ -698,8 +706,14 @@ export async function renderProject(container, id, { setTitle }) {
               const r = await ses.turn(said);
               transcript.push({ who: 'ava', text: r.text + (ses.ended ? `(会話終了: ${r.reason || r.next})` : '') });
             }
-            const verdict = extractJson(await ask(avaJudgeSystem(), [{ role: 'user', content: `# シナリオ\n${JSON.stringify(sc)}\n\n# 会話記録\n${transcript.map(m => `${m.who === 'user' ? 'お客様' : 'AVA'}: ${m.text}`).join('\n')}` }]));
-            Object.assign(sc, { transcript, pass: verdict?.pass === true, reason: String(verdict?.reason || '') });
+            const judged = await ask(avaJudgeSystem(), [{ role: 'user', content: `# シナリオ\n${JSON.stringify({ title: sc.title, persona: sc.persona, goal: sc.goal, expected: sc.expected })}\n\n# 会話記録\n${transcript.map(m => `${m.who === 'user' ? 'お客様' : 'AVA'}: ${m.text}`).join('\n')}` }]);
+            let verdict = null;
+            try { verdict = extractJson(judged, '採点結果'); } catch { /* 採点だけ読めなかった: このシナリオは未判定のまま、残りを続ける */ }
+            if (typeof verdict?.pass !== 'boolean') {
+              Object.assign(sc, { transcript, pass: null, reason: 'AIの採点結果を読み取れませんでした。もう一度「自動テストを実行」を押してください。' });
+            } else {
+              Object.assign(sc, { transcript, pass: verdict.pass, reason: String(verdict.reason || '') });
+            }
             await save();
           }
         });
