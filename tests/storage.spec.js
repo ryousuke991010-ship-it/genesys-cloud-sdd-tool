@@ -37,7 +37,7 @@ exports.run = async () => {
         if (path in files && body.sha !== `sha-${files[path].length}`) return json({ message: 'sha mismatch' }, 409);
         files[path] = unb64(body.content);
         commits.push(body.message);
-        return json({ content: { sha: 'x' } });
+        return json({ content: { sha: `sha-${files[path].length}` } }); // 実際のAPIと同じく、書き込んだファイルのSHAを返す
       }
       if (req.method() === 'DELETE') { delete files[path]; commits.push(body.message); return json({}); }
       return json({}, 405);
