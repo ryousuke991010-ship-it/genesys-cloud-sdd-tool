@@ -1,6 +1,7 @@
 /* GitHub保存先の難しい場面(api.github.com を実際の仕様に近い形でモック)
  * 1) 保存先のフォルダに関係のないファイルがある: README・他形式のJSON・壊れたJSON・サブフォルダ・名前の違う写し → 読み飛ばし、触らない
  * 2) 2台で同時に編集(SHA不一致): 別の端末の版を conflicts/ に退避してから保存し、知らせる。次の保存では退避しない
+ * 4)〜6) 退避後の再実行で二重に退避しない・書き出す前に閉じた変更を取り込みで失わない・削除の前に別の端末の版を退避
  * 3) 1MBを超えるプロジェクト: 通常のJSON形式の取得は 403 too_large になる(GitHubの仕様)ので、SHAは object 形式で取り、保存・復元できる */
 const crypto = require('crypto');
 const { launch, seedConnected, assert } = require('./helpers');
@@ -141,6 +142,56 @@ exports.run = async () => {
     assert(files['sdd-projects/prj_a.json'].includes('この端末の変更3'), 'この端末の版を保存');
     await page.evaluate(() => window.__sync.acknowledgeSync());
 
+    // 4) 退避の後に本体の保存が失敗して再実行しても、同じ版を何度も退避しない
+    await editLocal('prj_a', { messages: [{ role: 'user', content: 'この端末の変更4', at: 6 }] });
+    files['sdd-projects/prj_a.json'] = appFile(blank('prj_a', '共有の業務', 4000, { messages: [{ role: 'user', content: '別の端末の変更4', at: 7 }] }));
+    let failMain = true;
+    await page.route('https://api.github.com/repos/me/designs/contents/sdd-projects/prj_a.json', route => {
+      if (route.request().method() === 'PUT' && failMain) { failMain = false; return route.fulfill({ status: 502, json: { message: 'Bad Gateway' } }); }
+      return route.fallback();
+    });
+    const countBackups = text => Object.entries(files).filter(([f, t]) => f.includes('/conflicts/') && t.includes(text)).length;
+    assert((await flushNow()).status === 'error', '本体の保存が失敗');
+    assert(countBackups('別の端末の変更4') === 1, '退避は済んでいる');
+    assert((await flushNow()).status === 'conflict', '再実行で保存できる(知らせは残る)');
+    assert(countBackups('別の端末の変更4') === 1, `再実行で同じ版を二重に退避しない: ${countBackups('別の端末の変更4')}`);
+    assert(files['sdd-projects/prj_a.json'].includes('この端末の変更4'), 'この端末の版を保存');
+    await page.evaluate(() => window.__sync.acknowledgeSync());
+
+    // 5) 取り込みの方向: 書き出す前にタブを閉じた変更があり、その間に別の端末がより新しい版を保存した
+    let blockPut = true; // 閉じる直前の書き出しは届かなかったことにする
+    await page.route('https://api.github.com/repos/me/designs/contents/sdd-projects/prj_a.json', route => {
+      if (route.request().method() === 'PUT' && blockPut) return route.fulfill({ status: 503, json: { message: 'Service Unavailable' } });
+      return route.fallback();
+    });
+    await editLocal('prj_a', { messages: [{ role: 'user', content: '閉じる前の変更', at: 8 }] });
+    await page.reload();
+    files['sdd-projects/prj_a.json'] = appFile(blank('prj_a', '共有の業務', Date.now() + 60 * 60 * 1000, { messages: [{ role: 'user', content: '別の端末のもっと新しい変更', at: 9 }] }));
+    blockPut = false;
+    await page.reload();
+    await page.waitForSelector('#nav .nav-item');
+    await page.waitForFunction(() => document.querySelector('#syncPill').textContent.includes('⚠'), null, { timeout: 15000 });
+    await lib();
+    const after = await page.evaluate(async () => (await window.__store.listProjects()).map(p => ({ id: p.id, name: p.name, msg: p.messages?.[0]?.content })));
+    const shared = after.find(p => p.id === 'prj_a');
+    const copy = after.find(p => p.name === '共有の業務(この端末の未保存の変更)');
+    assert(shared?.msg === '別の端末のもっと新しい変更', `保存先の新しい版を取り込む: ${JSON.stringify(shared)}`);
+    assert(copy?.msg === '閉じる前の変更', `書き出せなかった変更は別のプロジェクトとして残す: ${JSON.stringify(after)}`);
+    assert((await page.evaluate(() => window.__sync.getSyncState().message)).includes('この端末の未保存の変更'), '知らせる');
+    await flushNow();
+    assert(Object.values(files).some(t => t.includes('閉じる前の変更') && t.includes('この端末の未保存の変更')), '残した版も保存先に書き出す');
+    assert(files['sdd-projects/prj_a.json'].includes('別の端末のもっと新しい変更'), '取り込んだ版を上書きしない');
+    await page.evaluate(() => window.__sync.acknowledgeSync());
+
+    // 6) 削除: 最後に見た版から別の端末で更新されていたら、消す前に退避する
+    files['sdd-projects/prj_a.json'] = appFile(blank('prj_a', '共有の業務', Date.now() + 2 * 60 * 60 * 1000, { messages: [{ role: 'user', content: '消される前の別の端末の変更', at: 10 }] }));
+    await page.evaluate(async () => { await window.__store.deleteProject('prj_a'); });
+    const st5 = await flushNow();
+    assert(!('sdd-projects/prj_a.json' in files), '削除は保存先に反映');
+    assert(countBackups('消される前の別の端末の変更') === 1, '消す前に別の端末の版を退避');
+    assert(st5.status === 'conflict' && st5.message.includes('削除する前に'), `削除時の退避を知らせる: ${JSON.stringify(st5)}`);
+    await page.evaluate(() => window.__sync.acknowledgeSync());
+
     // 3) 1MBを超えるプロジェクト
     const bigText = 'あ'.repeat(400 * 1024); // UTF-8で約1.2MB
     await page.evaluate(async text => {
@@ -163,7 +214,8 @@ exports.run = async () => {
     const restored = await page.evaluate(async () => (await window.__store.getProject('prj_big')).messages[0].content.length);
     assert(restored === bigText.length, `中身も欠けずに戻る: ${restored}`);
 
-    const unexpected = errors.filter(e => !/status of (404|403|409)/.test(e));
+    // 意図した失敗応答と、テストで操作なしに再読み込みした時のブラウザの警告(閉じる前の確認は出せない)は除く
+    const unexpected = errors.filter(e => !/status of (404|403|409|502|503)/.test(e) && !/beforeunload' confirmation panel/.test(e));
     assert(!unexpected.length, `コンソールエラー: ${unexpected.join(' | ')}`);
   } finally {
     await close();
