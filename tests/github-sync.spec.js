@@ -159,16 +159,20 @@ exports.run = async () => {
     await page.evaluate(() => window.__sync.acknowledgeSync());
 
     // 5) 取り込みの方向: 書き出す前にタブを閉じた変更があり、その間に別の端末がより新しい版を保存した
-    let blockPut = true; // 閉じる直前の書き出しは届かなかったことにする
-    await page.route('https://api.github.com/repos/me/designs/contents/sdd-projects/prj_a.json', route => {
-      if (route.request().method() === 'PUT' && blockPut) return route.fulfill({ status: 503, json: { message: 'Service Unavailable' } });
-      return route.fallback();
-    });
+    // タブを閉じる: 閉じる直前の書き出しは保存先に届かない(古いページの通信は止めたまま捨てる)。新しいページの通信は通す
+    let hang = false;
+    const held = [];
+    await page.route('https://api.github.com/**', route => { if (hang) { held.push(route); return undefined; } return route.fallback(); });
+    const reopenWithoutFlush = async () => {
+      hang = true;
+      const committed = new Promise(r => page.once('framenavigated', () => { hang = false; r(); }));
+      await page.reload();
+      await committed;
+      held.splice(0).forEach(r => r.abort().catch(() => {}));
+    };
     await editLocal('prj_a', { messages: [{ role: 'user', content: '閉じる前の変更', at: 8 }] });
-    await page.reload();
     files['sdd-projects/prj_a.json'] = appFile(blank('prj_a', '共有の業務', Date.now() + 60 * 60 * 1000, { messages: [{ role: 'user', content: '別の端末のもっと新しい変更', at: 9 }] }));
-    blockPut = false;
-    await page.reload();
+    await reopenWithoutFlush();
     await page.waitForSelector('#nav .nav-item');
     await page.waitForFunction(() => document.querySelector('#syncPill').textContent.includes('⚠'), null, { timeout: 15000 });
     await lib();
@@ -181,6 +185,24 @@ exports.run = async () => {
     await flushNow();
     assert(Object.values(files).some(t => t.includes('閉じる前の変更') && t.includes('この端末の未保存の変更')), '残した版も保存先に書き出す');
     assert(files['sdd-projects/prj_a.json'].includes('別の端末のもっと新しい変更'), '取り込んだ版を上書きしない');
+    await page.evaluate(() => window.__sync.acknowledgeSync());
+
+    // 5b) 時計のずれ: 保存先が前回の同期から変わっていなければ(SHAが同じ)、日時が新しく見えても取り込まず、手元の版を書き出す
+    await editLocal('prj_a', { messages: [{ role: 'user', content: '時計がずれた端末の変更', at: 11 }] }); // 手元の日時は保存先(1時間先)より古い
+    const before5b = Object.keys(files).length;
+    await reopenWithoutFlush();
+    await page.waitForSelector('#nav .nav-item');
+    await lib();
+    assert((await page.evaluate(async () => (await window.__store.getProject('prj_a')).messages[0].content)) === '時計がずれた端末の変更', '保存先が変わっていなければ手元の版を守る');
+    assert((await flushNow()).status === 'ok', '写しを作らず、知らせも出さない');
+    assert(files['sdd-projects/prj_a.json'].includes('時計がずれた端末の変更') && Object.keys(files).length === before5b, '手元の版を書き出す(余計な写し・退避なし)');
+
+    // 5c) 「今すぐ同期する」(同じ保存先への切り替え)でも、書き出し待ちの変更を守る
+    await editLocal('prj_a', { messages: [{ role: 'user', content: '同期を押す前の変更', at: 12 }] });
+    files['sdd-projects/prj_a.json'] = appFile(blank('prj_a', '共有の業務', Date.now() + 3 * 60 * 60 * 1000, { messages: [{ role: 'user', content: '別の端末の変更5c', at: 13 }] }));
+    await page.evaluate(async () => { await window.__sync.switchMode(window.__sync.storageSettings()); });
+    const after5c = await page.evaluate(async () => (await window.__store.listProjects()).map(p => p.messages?.[0]?.content));
+    assert(after5c.includes('同期を押す前の変更') && after5c.includes('別の端末の変更5c'), `どちらの変更も残す: ${after5c}`);
     await page.evaluate(() => window.__sync.acknowledgeSync());
 
     // 6) 削除: 最後に見た版から別の端末で更新されていたら、消す前に退避する
@@ -215,7 +237,7 @@ exports.run = async () => {
     assert(restored === bigText.length, `中身も欠けずに戻る: ${restored}`);
 
     // 意図した失敗応答と、テストで操作なしに再読み込みした時のブラウザの警告(閉じる前の確認は出せない)は除く
-    const unexpected = errors.filter(e => !/status of (404|403|409|502|503)/.test(e) && !/beforeunload' confirmation panel/.test(e));
+    const unexpected = errors.filter(e => !/status of (404|403|409|502|503)/.test(e) && !/beforeunload' confirmation panel|net::ERR_FAILED/.test(e));
     assert(!unexpected.length, `コンソールエラー: ${unexpected.join(' | ')}`);
   } finally {
     await close();
