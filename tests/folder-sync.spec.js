@@ -1,7 +1,7 @@
 /* PCのフォルダ保存先の同時編集(フォルダはブラウザ内の非公開ファイルシステム OPFS で代用)
  * 「前回の同期から変わったか」を更新日時ではなく中身の要約(SHA-256)で判定することを確かめる
  * 1) 別の端末の変更に古い日時が付いていても(時計のずれ)、上書きする前に conflicts/ へ退避する
- * 2) 自分だけが続けて保存した時は退避しない
+ * 2) 自分だけが続けて保存した時・中身を変えずに書き直されただけの時は退避しない。書き出し待ちが無ければ日時の古い別の端末の変更も取り込む
  * 3) 保存先が変わっていなければ、日時が新しく見えても取り込まずに手元の版を守る
  * 4) 未書き出しの変更と、保存先の別の版がぶつかったら、手元の版を別のプロジェクトとして残す
  * 5) 削除の前に、別の端末で更新された版を退避する */
@@ -15,6 +15,9 @@ exports.run = async () => {
     await seedConnected(page, url);
     await page.waitForSelector('.hero');
     await page.evaluate(async () => {
+      // 保存の1.5秒後に予約される自動の書き出しは止め、各手順では明示的に書き出す(遅い環境でも順序が崩れないように)
+      const origSetTimeout = window.setTimeout.bind(window);
+      window.setTimeout = (fn, ms, ...args) => (ms === 1500 ? 0 : origSetTimeout(fn, ms, ...args));
       window.showDirectoryPicker = async () => (await navigator.storage.getDirectory()).getDirectoryHandle('sdd', { create: true });
       window.__store = await import('./js/core/store.js');
       window.__sync = await import('./js/core/sync.js');
@@ -51,6 +54,17 @@ exports.run = async () => {
     await edit('この端末の変更2');
     assert((await flush()).status === 'ok', '通常の保存');
     assert((await conflicts()).length === 1, '自分の続けての保存では退避しない');
+
+    // 2b) 別の端末が中身を変えずに書き直しただけ(保存時刻だけ違う)なら、別の端末の変更とみなさない
+    await page.evaluate(async () => { const d = JSON.parse(await window.__fs.read('prj_f.json')); d.savedAt = '2099-01-01T00:00:00.000Z'; await window.__fs.write('prj_f.json', JSON.stringify(d, null, 2)); });
+    await edit('この端末の変更3');
+    assert((await flush()).status === 'ok' && (await conflicts()).length === 1, '書き直しただけでは退避しない');
+
+    // 2c) 書き出し待ちが無い時、別の端末の変更は日時が古くても取り込む(時計の遅れた端末の変更を見落とさない)
+    await other('古い日時の別の端末の変更', 1);
+    await page.evaluate(() => window.__sync.pull());
+    const pulled2c = await page.evaluate(async () => (await window.__store.getProject('prj_f')).messages[0].content);
+    assert(pulled2c === '古い日時の別の端末の変更', `日時が古くても、保存先が変わっていれば取り込む: ${pulled2c}`);
 
     // 3) 保存先は変わっていないが、保存先の日時の方が新しく見える(この端末の時計が遅れている)
     await edit('時計が遅れた端末の変更');

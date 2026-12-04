@@ -62,10 +62,21 @@ export async function requestPersist() {
   }
 }
 
-/** 文字列の SHA-256(16進)。フォルダの「元の版」の判定に使う */
+/** 文字列の SHA-256(16進) */
 async function digest(text) {
   const buf = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text));
   return [...new Uint8Array(buf)].map(b => b.toString(16).padStart(2, '0')).join('');
+}
+/**
+ * フォルダの「元の版」に使う中身の要約。このアプリのファイルは保存時刻(savedAt)を除いたプロジェクト部分だけにかける
+ * (中身が同じまま書き直しただけで「別の端末の変更」と誤判定しないため)。それ以外のファイルは全文にかける。
+ */
+async function contentHash(text) {
+  try {
+    const d = JSON.parse(text);
+    if (d?.format === FILE_FORMAT && d.project) return digest(JSON.stringify(d.project));
+  } catch { /* このアプリの形式でない */ }
+  return digest(text);
 }
 // 同じ秒に続けて退避しても名前がぶつからないよう、ミリ秒と短い乱数を付ける
 const stamp = () => `${new Date().toISOString().replace(/[-:]/g, '').replace('.', '').replace('Z', '')}-${Math.random().toString(36).slice(2, 6)}`;
@@ -118,9 +129,11 @@ const folder = {
     const hash = folder.seen.get(id);
     if (hash) await folder.setBase(id, hash);
   },
-  async remoteUnchanged(id) {
+  /** 直前の readAll で見た版が、前回この端末が同期した版から: 'unchanged' / 'changed' / 'unknown'(元の版の記録なし) */
+  async remoteState(id) {
     const hash = folder.seen.get(id);
-    return Boolean(hash) && hash === (await folder.bases())[id];
+    const base = (await folder.bases())[id];
+    return !hash || !base ? 'unknown' : hash === base ? 'unchanged' : 'changed';
   },
   async readText(h, name) {
     try {
@@ -134,7 +147,7 @@ const folder = {
   async backupIfChanged(h, id, label, localUpdatedAt) {
     const text = await folder.readText(h, fileName(id));
     if (text == null) return;
-    const hash = await digest(text);
+    const hash = await contentHash(text);
     if (hash === (await folder.bases())[id]) return;
     let remote = null;
     try { remote = parseFile(text); } catch { /* このアプリの形式でなければ退避して残す */ }
@@ -156,7 +169,7 @@ const folder = {
     const w = await fh.createWritable();
     await w.write(text);
     await w.close();
-    await folder.setBase(project.id, await digest(text));
+    await folder.setBase(project.id, await contentHash(text));
   },
   async remove(id) {
     const h = await folder.ready();
@@ -174,7 +187,7 @@ const folder = {
       try {
         const text = await (await entry.getFile()).text();
         const p = parseFile(text);
-        if (p && name === fileName(p.id)) { out.push(p); folder.seen.set(p.id, await digest(text)); }
+        if (p && name === fileName(p.id)) { out.push(p); folder.seen.set(p.id, await contentHash(text)); }
       } catch { /* このアプリのファイルでないものは無視 */ }
     }
     return out;
@@ -263,10 +276,11 @@ const github = {
   },
   seen: new Map(),
   conflicts: [],
-  /** 直前の readAll で見た版が、前回この端末が同期した版と同じか(=保存先は前回から変わっていない) */
-  async remoteUnchanged(id) {
+  /** 直前の readAll で見た版が、前回この端末が同期した版から: 'unchanged' / 'changed' / 'unknown'(元の版の記録なし) */
+  async remoteState(id) {
     const sha = github.seen.get(id);
-    return Boolean(sha) && sha === (await github.bases())[github.baseKey(github.cfg(), id)];
+    const base = (await github.bases())[github.baseKey(github.cfg(), id)];
+    return !sha || !base ? 'unknown' : sha === base ? 'unchanged' : 'changed';
   },
   async write(project) {
     const g = github.cfg();
@@ -441,18 +455,20 @@ export async function pull() {
       const local = await getProject(p.id);
       const unsynced = pending.get(p.id);
       if (!local && unsynced === 'delete') continue; // この端末で削除して、まだ書き出していない: 戻さない(削除時に版を確かめる)
-      // 保存先が前回の同期から変わっていない(GitHubでSHAが同じ)なら、日時が新しく見えても取り込まない(時計のずれ対策)
-      if (local && unsynced === 'save' && b.remoteUnchanged && await b.remoteUnchanged(p.id)) continue;
-      if (local && unsynced === 'save' && (p.updatedAt || 0) > (local.updatedAt || 0)) {
+      // 「前回の同期から保存先が変わったか」は元の版(SHA・中身の要約)で判定し、分からない時だけ更新日時に頼る(時計のずれ対策)
+      const state = b.remoteState ? await b.remoteState(p.id) : 'unknown';
+      if (local && unsynced === 'save' && state === 'unchanged') continue; // 日時が新しく見えても取り込まず、手元の版を守る
+      const remoteNewer = !local || state === 'changed' || (state === 'unknown' && (p.updatedAt || 0) > (local.updatedAt || 0));
+      if (local && unsynced === 'save' && remoteNewer) {
         // この端末の未書き出しの変更と、保存先のより新しい版がぶつかった: 手元の版を別のプロジェクトとして残してから取り込む
         const copy = await saveProject({ ...local, id: copyId(local.id), name: `${local.name}(この端末の未保存の変更)` });
         pending.delete(p.id);
         await persistPending();
         unackedConflicts.push({ text: `「${local.name}」: 保存先の新しい版を取り込み、この端末の未保存の変更は「${copy.name}」として残しました` });
       }
-      if (!local || (p.updatedAt || 0) > (local.updatedAt || 0)) { await putProjectRaw(p); pulled++; }
+      if (remoteNewer) { await putProjectRaw(p); pulled++; }
       // 取り込んだ・同じ版だった時だけ「元の版」とする(手元の方が新しい時は、手元が保存先の版から作られたとは限らない)
-      if (b.markSynced && (!local || (p.updatedAt || 0) >= (local.updatedAt || 0))) await b.markSynced(p.id);
+      if (b.markSynced && (remoteNewer || (p.updatedAt || 0) === (local.updatedAt || 0))) await b.markSynced(p.id);
     }
     await persistPending();
     if (!showConflicts()) setState({ status: pending.size ? 'pending' : 'ok', message: pending.size ? '保存先への書き出しを待っています' : '保存先と同期済み', at: Date.now() });
