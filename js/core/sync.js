@@ -13,8 +13,8 @@
  *     別の端末の変更とみなす。その版を conflicts/ に退避してから上書きする(削除の前も同じ)。退避先は読み込み対象の外。
  *   取り込み: まだ書き出していない変更(タブを閉じても残るよう、この端末に記録する)があるプロジェクトに、保存先の
  *     別の版が来たら、手元の版を「(この端末の未保存の変更)」という別のプロジェクトとして残してから取り込む。
- *     GitHubは「前回の同期から保存先が変わったか」をSHAで判定する(時計のずれに左右されない)。フォルダは更新日時で
- *     判定するため、別の端末の変更に古い日時が付いていると、手元の版が上書きしうる(フォルダの同期サービス側の履歴に頼る)。
+ *     「前回の同期から保存先が変わったか」は、GitHubはSHA、フォルダは中身のSHA-256で判定する(時計のずれに左右されない)。
+ *   書き出し(フォルダ): GitHubと同じく、保存先の中身が元の版から変わっていたら conflicts/ サブフォルダに退避してから上書きする。
  */
 import { loadSettings, saveSettings, listProjects, getProject, saveProject, putProjectRaw, setChangeHook, getMeta, setMeta } from './store.js';
 
@@ -62,6 +62,14 @@ export async function requestPersist() {
   }
 }
 
+/** 文字列の SHA-256(16進)。フォルダの「元の版」の判定に使う */
+async function digest(text) {
+  const buf = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text));
+  return [...new Uint8Array(buf)].map(b => b.toString(16).padStart(2, '0')).join('');
+}
+// 同じ秒に続けて退避しても名前がぶつからないよう、ミリ秒と短い乱数を付ける
+const stamp = () => `${new Date().toISOString().replace(/[-:]/g, '').replace('.', '').replace('Z', '')}-${Math.random().toString(36).slice(2, 6)}`;
+
 const fileText = project => JSON.stringify({ format: FILE_FORMAT, version: 1, savedAt: new Date().toISOString(), project }, null, 2);
 const fileName = id => `${id.replace(/[^A-Za-z0-9_-]/g, '_')}.json`;
 function parseFile(text) {
@@ -89,27 +97,84 @@ const folder = {
     const h = await window.showDirectoryPicker({ id: 'gc-sdd', mode: 'readwrite' });
     await setMeta('folderHandle', h);
     folderHandle = h;
+    folder.baseCache = {};
+    await setMeta('folderBase', {}); // 別のフォルダを選んだら、元の版の記録は使えない
     return h;
+  },
+  /* 元の版: 最後に読んだ・書いたファイルの中身の要約(SHA-256)。日時に頼らず「前回の同期から変わったか」を判定する */
+  baseCache: null,
+  seen: new Map(),
+  conflicts: [],
+  async bases() {
+    if (!folder.baseCache) folder.baseCache = (await getMeta('folderBase')) || {};
+    return folder.baseCache;
+  },
+  async setBase(id, hash) {
+    const b = await folder.bases();
+    if (hash) b[id] = hash; else delete b[id];
+    await setMeta('folderBase', b);
+  },
+  async markSynced(id) {
+    const hash = folder.seen.get(id);
+    if (hash) await folder.setBase(id, hash);
+  },
+  async remoteUnchanged(id) {
+    const hash = folder.seen.get(id);
+    return Boolean(hash) && hash === (await folder.bases())[id];
+  },
+  async readText(h, name) {
+    try {
+      return await (await (await h.getFileHandle(name)).getFile()).text();
+    } catch (e) {
+      if (e.name === 'NotFoundError') return null;
+      throw e;
+    }
+  },
+  /** 保存先のファイルが元の版から変わっていたら(別の端末の変更)、conflicts/ に退避して元の版を更新する */
+  async backupIfChanged(h, id, label, localUpdatedAt) {
+    const text = await folder.readText(h, fileName(id));
+    if (text == null) return;
+    const hash = await digest(text);
+    if (hash === (await folder.bases())[id]) return;
+    let remote = null;
+    try { remote = parseFile(text); } catch { /* このアプリの形式でなければ退避して残す */ }
+    if (remote && localUpdatedAt != null && (remote.updatedAt || 0) === localUpdatedAt) { await folder.setBase(id, hash); return; } // 同じ版
+    const dir = await h.getDirectoryHandle('conflicts', { create: true });
+    const name = `${fileName(id).replace(/\.json$/, '')}-${stamp()}.json`;
+    const w = await (await dir.getFileHandle(name, { create: true })).createWritable();
+    await w.write(text);
+    await w.close();
+    await folder.setBase(id, hash); // 失敗して再実行されても、同じ版を何度も退避しない
+    const who = remote?.name || id;
+    folder.conflicts.push({ text: label === 'delete' ? `「${who}」: 削除する前に、別の端末で更新された版を conflicts/${name} に退避しました` : `「${who}」: 別の端末の版を conflicts/${name} に退避し、この端末の版を保存しました` });
   },
   async write(project) {
     const h = await folder.ready();
+    await folder.backupIfChanged(h, project.id, 'write', project.updatedAt || 0);
+    const text = fileText(project);
     const fh = await h.getFileHandle(fileName(project.id), { create: true });
     const w = await fh.createWritable();
-    await w.write(fileText(project));
+    await w.write(text);
     await w.close();
+    await folder.setBase(project.id, await digest(text));
   },
   async remove(id) {
     const h = await folder.ready();
+    await folder.backupIfChanged(h, id, 'delete', null);
     try { await h.removeEntry(fileName(id)); } catch (e) { if (e.name !== 'NotFoundError') throw e; }
+    await folder.setBase(id, null);
   },
   async readAll() {
     const h = await folder.ready();
     const out = [];
+    folder.seen.clear();
+    // フォルダ直下の .json だけを読む(conflicts/ などのサブフォルダ・他の形式・名前の違う写しは読まない)
     for await (const [name, entry] of h.entries()) {
       if (entry.kind !== 'file' || !name.endsWith('.json')) continue;
       try {
-        const p = parseFile(await (await entry.getFile()).text());
-        if (p) out.push(p);
+        const text = await (await entry.getFile()).text();
+        const p = parseFile(text);
+        if (p && name === fileName(p.id)) { out.push(p); folder.seen.set(p.id, await digest(text)); }
       } catch { /* このアプリのファイルでないものは無視 */ }
     }
     return out;
@@ -237,9 +302,7 @@ const github = {
   },
   /** conflicts/ に退避ファイルを置き、リポジトリ内のパスを返す */
   async putBackup(g, id, text, message) {
-    // 同じ秒に続けて退避しても名前がぶつからないよう、ミリ秒と短い乱数を付ける
-    const stamp = `${new Date().toISOString().replace(/[-:]/g, '').replace('.', '').replace('Z', '')}-${Math.random().toString(36).slice(2, 6)}`;
-    const backupPath = github.path(g, null).replace(/\/$/, '') + `/conflicts/${fileName(id).replace(/\.json$/, '')}-${stamp}.json`;
+    const backupPath = github.path(g, null).replace(/\/$/, '') + `/conflicts/${fileName(id).replace(/\.json$/, '')}-${stamp()}.json`;
     await github.call('PUT', backupPath, { body: { message, content: b64encode(text), branch: g.branch } }, g);
     return backupPath.replace(/^\/repos\/[^/]+\/[^/]+\/contents\//, '');
   },
