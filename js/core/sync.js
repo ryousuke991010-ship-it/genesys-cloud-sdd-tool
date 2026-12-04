@@ -7,8 +7,16 @@
  * どの方式でもブラウザ内のIndexedDBが手元の作業コピーで、保存先へは少し待ってからまとめて書き出す。
  * 起動時・切り替え時は保存先を読み、保存先の方が新しいプロジェクトだけを手元に取り込む(更新日時で判断)。
  * GitHubのトークンはこの端末にだけ置き、api.github.com にだけ送る。
+ *
+ * 2台での同時編集(どちらの変更も残し、利用者に知らせる):
+ *   書き出し(GitHub): 最後に読んだ・書いたファイルのSHA(元の版)を覚えておき、保存先の版が元の版から変わっていたら
+ *     別の端末の変更とみなす。その版を conflicts/ に退避してから上書きする(削除の前も同じ)。退避先は読み込み対象の外。
+ *   取り込み: まだ書き出していない変更(タブを閉じても残るよう、この端末に記録する)があるプロジェクトに、保存先の
+ *     別の版が来たら、手元の版を「(この端末の未保存の変更)」という別のプロジェクトとして残してから取り込む。
+ *     「前回の同期から保存先が変わったか」は、GitHubはSHA、フォルダは中身のSHA-256で判定する(時計のずれに左右されない)。
+ *   書き出し(フォルダ): GitHubと同じく、保存先の中身が元の版から変わっていたら conflicts/ サブフォルダに退避してから上書きする。
  */
-import { loadSettings, saveSettings, listProjects, getProject, putProjectRaw, setChangeHook, getMeta, setMeta } from './store.js';
+import { loadSettings, saveSettings, listProjects, getProject, saveProject, putProjectRaw, setChangeHook, getMeta, setMeta } from './store.js';
 
 export const MODES = {
   browser: { label: 'このブラウザだけ', icon: '🌐' },
@@ -54,6 +62,25 @@ export async function requestPersist() {
   }
 }
 
+/** 文字列の SHA-256(16進) */
+async function digest(text) {
+  const buf = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text));
+  return [...new Uint8Array(buf)].map(b => b.toString(16).padStart(2, '0')).join('');
+}
+/**
+ * フォルダの「元の版」に使う中身の要約。このアプリのファイルは保存時刻(savedAt)を除いたプロジェクト部分だけにかける
+ * (中身が同じまま書き直しただけで「別の端末の変更」と誤判定しないため)。それ以外のファイルは全文にかける。
+ */
+async function contentHash(text) {
+  try {
+    const d = JSON.parse(text);
+    if (d?.format === FILE_FORMAT && d.project) return digest(JSON.stringify(d.project));
+  } catch { /* このアプリの形式でない */ }
+  return digest(text);
+}
+// 同じ秒に続けて退避しても名前がぶつからないよう、ミリ秒と短い乱数を付ける
+const stamp = () => `${new Date().toISOString().replace(/[-:]/g, '').replace('.', '').replace('Z', '')}-${Math.random().toString(36).slice(2, 6)}`;
+
 const fileText = project => JSON.stringify({ format: FILE_FORMAT, version: 1, savedAt: new Date().toISOString(), project }, null, 2);
 const fileName = id => `${id.replace(/[^A-Za-z0-9_-]/g, '_')}.json`;
 function parseFile(text) {
@@ -63,8 +90,12 @@ function parseFile(text) {
 }
 
 /* ---------- PCのフォルダ ---------- */
+let folderHandle = null; // 一度選んだ・読み込んだフォルダはメモリに持ち、毎回データベースから読み直さない
 const folder = {
-  async handle() { return getMeta('folderHandle'); },
+  async handle() {
+    if (!folderHandle) folderHandle = (await getMeta('folderHandle')) || null;
+    return folderHandle;
+  },
   async permission(h, ask) {
     if (!h) return 'none';
     if (typeof h.queryPermission !== 'function') return 'granted';
@@ -76,27 +107,87 @@ const folder = {
   async pick() {
     const h = await window.showDirectoryPicker({ id: 'gc-sdd', mode: 'readwrite' });
     await setMeta('folderHandle', h);
+    folderHandle = h;
+    folder.baseCache = {};
+    await setMeta('folderBase', {}); // 別のフォルダを選んだら、元の版の記録は使えない
     return h;
+  },
+  /* 元の版: 最後に読んだ・書いたファイルの中身の要約(SHA-256)。日時に頼らず「前回の同期から変わったか」を判定する */
+  baseCache: null,
+  seen: new Map(),
+  conflicts: [],
+  async bases() {
+    if (!folder.baseCache) folder.baseCache = (await getMeta('folderBase')) || {};
+    return folder.baseCache;
+  },
+  async setBase(id, hash) {
+    const b = await folder.bases();
+    if (hash) b[id] = hash; else delete b[id];
+    await setMeta('folderBase', b);
+  },
+  async markSynced(id) {
+    const hash = folder.seen.get(id);
+    if (hash) await folder.setBase(id, hash);
+  },
+  /** 直前の readAll で見た版が、前回この端末が同期した版から: 'unchanged' / 'changed' / 'unknown'(元の版の記録なし) */
+  async remoteState(id) {
+    const hash = folder.seen.get(id);
+    const base = (await folder.bases())[id];
+    return !hash || !base ? 'unknown' : hash === base ? 'unchanged' : 'changed';
+  },
+  async readText(h, name) {
+    try {
+      return await (await (await h.getFileHandle(name)).getFile()).text();
+    } catch (e) {
+      if (e.name === 'NotFoundError') return null;
+      throw e;
+    }
+  },
+  /** 保存先のファイルが元の版から変わっていたら(別の端末の変更)、conflicts/ に退避して元の版を更新する */
+  async backupIfChanged(h, id, label, localUpdatedAt) {
+    const text = await folder.readText(h, fileName(id));
+    if (text == null) return;
+    const hash = await contentHash(text);
+    if (hash === (await folder.bases())[id]) return;
+    let remote = null;
+    try { remote = parseFile(text); } catch { /* このアプリの形式でなければ退避して残す */ }
+    if (remote && localUpdatedAt != null && (remote.updatedAt || 0) === localUpdatedAt) { await folder.setBase(id, hash); return; } // 同じ版
+    const dir = await h.getDirectoryHandle('conflicts', { create: true });
+    const name = `${fileName(id).replace(/\.json$/, '')}-${stamp()}.json`;
+    const w = await (await dir.getFileHandle(name, { create: true })).createWritable();
+    await w.write(text);
+    await w.close();
+    await folder.setBase(id, hash); // 失敗して再実行されても、同じ版を何度も退避しない
+    const who = remote?.name || id;
+    folder.conflicts.push({ text: label === 'delete' ? `「${who}」: 削除する前に、別の端末で更新された版を conflicts/${name} に退避しました` : `「${who}」: 別の端末の版を conflicts/${name} に退避し、この端末の版を保存しました` });
   },
   async write(project) {
     const h = await folder.ready();
+    await folder.backupIfChanged(h, project.id, 'write', project.updatedAt || 0);
+    const text = fileText(project);
     const fh = await h.getFileHandle(fileName(project.id), { create: true });
     const w = await fh.createWritable();
-    await w.write(fileText(project));
+    await w.write(text);
     await w.close();
+    await folder.setBase(project.id, await contentHash(text));
   },
   async remove(id) {
     const h = await folder.ready();
+    await folder.backupIfChanged(h, id, 'delete', null);
     try { await h.removeEntry(fileName(id)); } catch (e) { if (e.name !== 'NotFoundError') throw e; }
+    await folder.setBase(id, null);
   },
   async readAll() {
     const h = await folder.ready();
     const out = [];
+    folder.seen.clear();
+    // フォルダ直下の .json だけを読む(conflicts/ などのサブフォルダ・他の形式・名前の違う写しは読まない)
     for await (const [name, entry] of h.entries()) {
       if (entry.kind !== 'file' || !name.endsWith('.json')) continue;
       try {
-        const p = parseFile(await (await entry.getFile()).text());
-        if (p) out.push(p);
+        const text = await (await entry.getFile()).text();
+        const p = parseFile(text);
+        if (p && name === fileName(p.id)) { out.push(p); folder.seen.set(p.id, await contentHash(text)); }
       } catch { /* このアプリのファイルでないものは無視 */ }
     }
     return out;
@@ -127,14 +218,15 @@ const github = {
     if (!g.owner || !g.repo || !g.token) throw new Error('GitHubの保存先(オーナー・リポジトリ・トークン)が未設定です。');
     return g;
   },
-  async call(method, path, { body, raw } = {}, g = github.cfg()) {
+  /** accept: 'raw'(中身そのもの・100MBまで)/ 'object'(1MB超でもSHA等のメタ情報が取れる)/ 省略(通常のJSON・1MBまで) */
+  async call(method, path, { body, accept } = {}, g = github.cfg()) {
     let res;
     try {
       res = await fetch(`${GH}${path}`, {
         method,
         headers: {
           Authorization: `Bearer ${g.token}`,
-          Accept: raw ? 'application/vnd.github.raw+json' : 'application/vnd.github+json',
+          Accept: accept === 'raw' ? 'application/vnd.github.raw+json' : accept === 'object' ? 'application/vnd.github.object+json' : 'application/vnd.github+json',
           'X-GitHub-Api-Version': '2022-11-28',
           ...(body ? { 'Content-Type': 'application/json' } : {})
         },
@@ -154,30 +246,98 @@ const github = {
       throw err;
     }
     if (res.status === 204) return null;
-    return raw ? res.text() : res.json();
+    return accept === 'raw' ? res.text() : res.json();
   },
   path(g, id) {
     const dir = (g.dir || '').replace(/^\/+|\/+$/g, '');
     return `/repos/${encodeURIComponent(g.owner)}/${encodeURIComponent(g.repo)}/contents/${dir ? `${dir.split('/').map(encodeURIComponent).join('/')}/` : ''}${id ? fileName(id) : ''}`;
   },
+  /** 保存先のファイルのSHA。1MBを超えるファイルは通常のJSON形式では取れないため object 形式で取る */
   async sha(g, id) {
-    const meta = await github.call('GET', `${github.path(g, id)}?ref=${encodeURIComponent(g.branch)}`, {}, g);
+    const meta = await github.call('GET', `${github.path(g, id)}?ref=${encodeURIComponent(g.branch)}`, { accept: 'object' }, g);
     return meta?.sha || undefined;
+  },
+  /* 元の版(最後に読んだ・書いたSHA)。保存先(オーナー/リポジトリ/ブランチ/フォルダ)ごとに、この端末にだけ持つ */
+  baseKey(g, id) { return `${g.owner}/${g.repo}@${g.branch}:${(g.dir || '').replace(/^\/+|\/+$/g, '')}:${id}`; },
+  async bases() {
+    if (!github.baseCache) github.baseCache = (await getMeta('githubBase')) || {};
+    return github.baseCache;
+  },
+  async setBase(g, id, sha) {
+    const b = await github.bases();
+    if (sha) b[github.baseKey(g, id)] = sha; else delete b[github.baseKey(g, id)];
+    await setMeta('githubBase', b);
+  },
+  /** pull で保存先の版を手元に取り込んだ(または同じ版だった)時に呼ぶ */
+  async markSynced(id) {
+    const g = github.cfg();
+    const sha = github.seen.get(id);
+    if (sha) await github.setBase(g, id, sha);
+  },
+  seen: new Map(),
+  conflicts: [],
+  /** 直前の readAll で見た版が、前回この端末が同期した版から: 'unchanged' / 'changed' / 'unknown'(元の版の記録なし) */
+  async remoteState(id) {
+    const sha = github.seen.get(id);
+    const base = (await github.bases())[github.baseKey(github.cfg(), id)];
+    return !sha || !base ? 'unknown' : sha === base ? 'unchanged' : 'changed';
   },
   async write(project) {
     const g = github.cfg();
     const body = sha => ({ message: `SDD: 「${project.name}」を保存`, content: b64encode(fileText(project)), branch: g.branch, ...(sha ? { sha } : {}) });
+    const attempt = async () => {
+      const current = await github.sha(g, project.id);
+      const base = (await github.bases())[github.baseKey(g, project.id)];
+      if (current && current !== base) {
+        await github.backupIfDiverged(g, project);
+        // 退避は済んだ: この後の保存が失敗して再実行されても、同じ版を何度も退避しない
+        await github.setBase(g, project.id, current);
+      }
+      const res = await github.call('PUT', github.path(g, project.id), { body: body(current) }, g);
+      await github.setBase(g, project.id, res?.content?.sha);
+    };
     try {
-      await github.call('PUT', github.path(g, project.id), { body: body(await github.sha(g, project.id)) }, g);
+      await attempt();
     } catch (e) {
+      // 読んでから書くまでの間に別の端末が保存した: もう一度、版の確認からやり直す
       if (e.status !== 409 && e.status !== 422) throw e;
-      await github.call('PUT', github.path(g, project.id), { body: body(await github.sha(g, project.id)) }, g);
+      await attempt();
     }
+  },
+  /** 保存先の版が手元の版と違う(別の端末で更新された)なら、上書きする前に conflicts/ へ退避する */
+  async backupIfDiverged(g, project) {
+    const text = await github.call('GET', `${github.path(g, project.id)}?ref=${encodeURIComponent(g.branch)}`, { accept: 'raw' }, g);
+    if (text == null) return; // 確認の間に消された: 退避するものがない(本体の保存は409/422で版の確認からやり直す)
+    let remote = null;
+    try { remote = parseFile(text); } catch { /* このアプリの形式でなければ退避して残す */ }
+    if (remote && (remote.updatedAt || 0) === (project.updatedAt || 0)) return; // 同じ版(この端末が書いたもの)
+    const path = await github.putBackup(g, project.id, text, `SDD: 「${remote?.name || project.name}」の別の端末の版を退避`);
+    github.conflicts.push({ text: `「${project.name}」: 別の端末の版を ${path} に退避し、この端末の版を保存しました` });
+  },
+  /** conflicts/ に退避ファイルを置き、リポジトリ内のパスを返す */
+  async putBackup(g, id, text, message) {
+    const backupPath = github.path(g, null).replace(/\/$/, '') + `/conflicts/${fileName(id).replace(/\.json$/, '')}-${stamp()}.json`;
+    await github.call('PUT', backupPath, { body: { message, content: b64encode(text), branch: g.branch } }, g);
+    return backupPath.replace(/^\/repos\/[^/]+\/[^/]+\/contents\//, '');
   },
   async remove(id) {
     const g = github.cfg();
     const sha = await github.sha(g, id);
-    if (sha) await github.call('DELETE', github.path(g, id), { body: { message: `SDD: プロジェクト ${id} を削除`, sha, branch: g.branch } }, g);
+    if (sha) {
+      // 最後に見た版から別の端末で更新されていたら、消す前に退避する(この端末はその変更を見ていない)
+      if (sha !== (await github.bases())[github.baseKey(g, id)]) {
+        const text = await github.call('GET', `${github.path(g, id)}?ref=${encodeURIComponent(g.branch)}`, { accept: 'raw' }, g);
+        if (text != null) {
+          let name = id;
+          try { name = parseFile(text)?.name || id; } catch { /* 名前が読めなくても退避する */ }
+          const path = await github.putBackup(g, id, text, `SDD: 「${name}」を削除する前に、別の端末の版を退避`);
+          github.conflicts.push({ text: `「${name}」: 削除する前に、別の端末で更新された版を ${path} に退避しました` });
+          await github.setBase(g, id, sha); // 削除が失敗して再実行されても、同じ版を何度も退避しない
+        }
+      }
+      await github.call('DELETE', github.path(g, id), { body: { message: `SDD: プロジェクト ${id} を削除`, sha, branch: g.branch } }, g);
+    }
+    await github.setBase(g, id, null);
   },
   async readAll() {
     const g = github.cfg();
@@ -185,10 +345,12 @@ const github = {
     if (!list) return [];
     if (!Array.isArray(list)) throw new Error('GitHubの保存先がフォルダではありません。「フォルダ」の設定を確認してください。');
     const out = [];
+    github.seen.clear();
+    // フォルダ直下の .json だけを読む(サブフォルダ・他の形式・このアプリの形式でないJSONは無視する)
     for (const f of list.filter(x => x.type === 'file' && x.name.endsWith('.json'))) {
       try {
-        const p = parseFile(await github.call('GET', `${github.path(g, null)}${encodeURIComponent(f.name)}?ref=${encodeURIComponent(g.branch)}`, { raw: true }, g));
-        if (p) out.push(p);
+        const p = parseFile(await github.call('GET', `${github.path(g, null)}${encodeURIComponent(f.name)}?ref=${encodeURIComponent(g.branch)}`, { accept: 'raw' }, g));
+        if (p && f.name === fileName(p.id)) { out.push(p); github.seen.set(p.id, f.sha); }
       } catch { /* このアプリのファイルでないものは無視 */ }
     }
     return out;
@@ -210,16 +372,32 @@ const backend = mode => (mode === 'folder' ? folder : mode === 'github' ? github
 const pending = new Map();
 let timer = null;
 
+/* まだ書き出していない変更の一覧は、タブを閉じても残るようこの端末に記録する(保存先の方式ごと) */
+const PENDING_KEY = 'syncPending';
+const inflight = new Map(); // 書き出し中(まだ保存先に届いたと確かめていない)の項目。記録には pending と合わせて残す
+function persistPending() {
+  const items = [...new Map([...inflight, ...pending]).entries()];
+  return setMeta(PENDING_KEY, { mode: currentMode(), items }).catch(() => { /* 記録できなくても書き出しは続ける */ });
+}
+async function restorePending() {
+  const saved = await getMeta(PENDING_KEY).catch(() => null);
+  if (saved?.mode !== currentMode() || !Array.isArray(saved.items)) return;
+  saved.items.forEach(([id, kind]) => { if (!pending.has(id)) pending.set(id, kind); });
+}
+
 function schedule(kind, project) {
   const mode = currentMode();
   if (!backend(mode)) return;
   pending.set(project.id, kind);
+  persistPending();
   setState({ status: 'pending', message: '保存先への書き出しを待っています' });
   clearTimeout(timer);
   timer = setTimeout(flush, DELAY[mode]);
 }
 
 export const hasUnsynced = () => pending.size > 0;
+const copyId = id => `${id}_copy_${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`;
+const unackedConflicts = [];
 
 /** 予約されている書き出しを今すぐ行う */
 export async function flush() {
@@ -228,6 +406,7 @@ export async function flush() {
   const b = backend(mode);
   if (!b || !pending.size) return;
   const jobs = [...pending.entries()];
+  jobs.forEach(([id, kind]) => inflight.set(id, kind));
   pending.clear();
   setState({ status: 'saving', message: '保存先に書き出し中…' });
   try {
@@ -237,12 +416,31 @@ export async function flush() {
         const p = await getProject(id);
         if (p) await b.write(p);
       }
+      inflight.delete(id);
     }
-    setState({ status: 'ok', message: '保存先に保存済み', at: Date.now() });
+    await persistPending();
+    unackedConflicts.push(...(b.conflicts || []).splice(0));
+    if (!showConflicts()) setState({ status: 'ok', message: '保存先に保存済み', at: Date.now() });
   } catch (e) {
-    jobs.forEach(([id, kind]) => { if (!pending.has(id)) pending.set(id, kind); });
+    // 途中まで成功した分の退避の知らせは捨てない(次に保存できた時に出す)
+    unackedConflicts.push(...(b.conflicts || []).splice(0));
+    jobs.forEach(([id, kind]) => { inflight.delete(id); if (!pending.has(id)) pending.set(id, kind); });
+    await persistPending();
     setState({ status: e.needsPermission ? 'needsPermission' : 'error', message: e.message });
   }
+}
+
+/** 退避の知らせは、利用者が確認する(上部の表示を押す)まで出し続ける。知らせがあれば true */
+function showConflicts() {
+  if (!unackedConflicts.length) return false;
+  setState({ status: 'conflict', message: `別の端末との同時編集がありました(どちらの変更も残しています): ${unackedConflicts.map(c => c.text).join(' / ')}`, at: Date.now() });
+  return true;
+}
+
+/** 退避の知らせを読んだ(上部の表示を元に戻す) */
+export function acknowledgeSync() {
+  unackedConflicts.length = 0;
+  if (state.status === 'conflict') setState({ status: pending.size ? 'pending' : 'ok', message: pending.size ? '保存先への書き出しを待っています' : '保存先に保存済み' });
 }
 
 /** 保存先を読み、保存先の方が新しいものを手元に取り込む。戻り値: { pulled, remote } */
@@ -255,12 +453,29 @@ export async function pull() {
     let pulled = 0;
     for (const p of remote) {
       const local = await getProject(p.id);
-      if (!local || (p.updatedAt || 0) > (local.updatedAt || 0)) { await putProjectRaw(p); pulled++; }
+      const unsynced = pending.get(p.id);
+      if (!local && unsynced === 'delete') continue; // この端末で削除して、まだ書き出していない: 戻さない(削除時に版を確かめる)
+      // 「前回の同期から保存先が変わったか」は元の版(SHA・中身の要約)で判定し、分からない時だけ更新日時に頼る(時計のずれ対策)
+      const state = b.remoteState ? await b.remoteState(p.id) : 'unknown';
+      if (local && unsynced === 'save' && state === 'unchanged') continue; // 日時が新しく見えても取り込まず、手元の版を守る
+      const remoteNewer = !local || state === 'changed' || (state === 'unknown' && (p.updatedAt || 0) > (local.updatedAt || 0));
+      if (local && unsynced === 'save' && remoteNewer) {
+        // この端末の未書き出しの変更と、保存先のより新しい版がぶつかった: 手元の版を別のプロジェクトとして残してから取り込む
+        const copy = await saveProject({ ...local, id: copyId(local.id), name: `${local.name}(この端末の未保存の変更)` });
+        pending.delete(p.id);
+        await persistPending();
+        unackedConflicts.push({ text: `「${local.name}」: 保存先の新しい版を取り込み、この端末の未保存の変更は「${copy.name}」として残しました` });
+      }
+      if (remoteNewer) { await putProjectRaw(p); pulled++; }
+      // 取り込んだ・同じ版だった時だけ「元の版」とする(手元の方が新しい時は、手元が保存先の版から作られたとは限らない)
+      if (b.markSynced && (remoteNewer || (p.updatedAt || 0) === (local.updatedAt || 0))) await b.markSynced(p.id);
     }
-    setState({ status: pending.size ? 'pending' : 'ok', message: pending.size ? '保存先への書き出しを待っています' : '保存先と同期済み', at: Date.now() });
+    await persistPending();
+    if (!showConflicts()) setState({ status: pending.size ? 'pending' : 'ok', message: pending.size ? '保存先への書き出しを待っています' : '保存先と同期済み', at: Date.now() });
     return { pulled, remote: remote.length };
   } catch (e) {
-    setState({ status: e.needsPermission ? 'needsPermission' : 'error', message: e.message });
+    await persistPending();
+    showConflicts() || setState({ status: e.needsPermission ? 'needsPermission' : 'error', message: e.message });
     throw e;
   }
 }
@@ -274,8 +489,11 @@ export async function pushAll() {
 
 /** 保存先を切り替える: 保存先を読み(新しい方を取り込み)、手元の全件を書き出す */
 export async function switchMode(storage) {
+  const sameMode = storageSettings().mode === storage.mode;
   saveStorageSettings(storage);
-  pending.clear();
+  // 同じ方式のまま「今すぐ同期する」時は、書き出し待ちを消さない(取り込みで手元の未書き出しの変更を守るため)
+  if (!sameMode) pending.clear();
+  await persistPending();
   if (!backend(storage.mode)) { setState({ status: 'idle', message: '', at: null }); return { pulled: 0, remote: 0 }; }
   const r = await pull();
   await pushAll();
@@ -306,9 +524,12 @@ export async function initSync() {
     if (pending.size) { flush(); e.preventDefault(); e.returnValue = ''; }
   });
   if (!backend(currentMode())) return null;
+  await restorePending(); // 前回書き出せなかった変更(タブを閉じた等)を、取り込みの前に思い出す
   try {
     return await pull();
   } catch {
     return null;
+  } finally {
+    if (pending.size) { clearTimeout(timer); timer = setTimeout(flush, DELAY[currentMode()]); }
   }
 }

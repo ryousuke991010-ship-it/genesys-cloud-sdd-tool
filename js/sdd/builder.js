@@ -99,14 +99,16 @@ async function findUserByEmail(email) {
   return list.find(u => (u.email || '').toLowerCase() === email) || null;
 }
 
-async function listAll(path) {
+/** strict: 上限ページまで読んでも続きがある時、黙って打ち切らずに例外にする(取りこぼしが誤判定につながる時に使う) */
+async function listAll(path, { maxPages = 20, strict = false } = {}) {
   const out = [];
-  for (let page = 1; page <= 20; page++) {
+  for (let page = 1; page <= maxPages; page++) {
     const data = await gcGet(`${path}${path.includes('?') ? '&' : '?'}pageSize=100&pageNumber=${page}`);
     if (!data || !Array.isArray(data.entities)) throw new Error(`${path.split('?')[0]} の応答形式が想定と違います。`);
     out.push(...data.entities);
-    if (data.entities.length < 100 || page >= (data.pageCount || 1)) break;
+    if (data.entities.length < 100 || page >= (data.pageCount || 1)) return out;
   }
+  if (strict) throw new Error(`件数が多すぎて全件を確認できません(${maxPages * 100}件まで)。Genesys Cloudの画面で確認してください。`);
   return out;
 }
 
@@ -232,12 +234,34 @@ async function planItem(it, { knownIds, planned, userOf }) {
       }
       return;
     }
+    case 'dataTable': {
+      const found = await findByName(P.dataTable, it.name);
+      it.id = found?.id || null;
+      if (!found) { it.status = 'create'; return; }
+      it.status = 'exists';
+      if (!isManaged(found, knownIds)) { it.error = 'このアプリ以外で作られた同名のデータテーブルのため、変更しません。'; return; }
+      // このアプリが作った表で、前回の構築で登録しきれなかった行があれば、その行だけを追加する(既存の行は変更・削除しない)
+      const keys = await tableRowKeys(found.id);
+      const missing = it.rows.filter(r => !keys.has(r.key));
+      if (missing.length) {
+        it.status = 'update';
+        it.addRows = missing;
+        it.note = `設計書の行のうち${missing.length}件が未登録のため、その行だけを追加します(既存の行は変更しません)。`;
+      } else if (knownIds.has(found.id)) it.note = '前回までの構築で作成済み';
+      return;
+    }
     default: {
       const found = await findByName(P[it.type], it.name);
       it.status = found ? 'exists' : 'create';
       it.id = found?.id || null;
+      if (found && knownIds.has(found.id)) it.note = '前回までの構築で作成済み';
     }
   }
+}
+
+/** データテーブルに登録済みの行のキー(全ページ) */
+async function tableRowKeys(tableId) {
+  return new Set((await listAll(`${P.dataTable}/${encodeURIComponent(tableId)}/rows?showbrief=true`, { maxPages: 100, strict: true })).map(r => String(r.key)));
 }
 
 /* ---------- 実行 ---------- */
@@ -291,12 +315,15 @@ async function executeItem(spec, it, items, onProgress) {
       return;
     }
     case 'dataTable': {
-      const created = await gcWrite('POST', P.dataTable, it.payload);
-      it.id = created?.id;
-      if (!it.id) return;
+      if (it.status === 'create') {
+        const created = await gcWrite('POST', P.dataTable, it.payload);
+        it.id = created?.id;
+        if (!it.id) return;
+      }
+      const rows = it.status === 'update' ? (it.addRows || []) : it.rows;
       let n = 0;
-      for (const row of it.rows) {
-        onProgress(`データテーブル「${it.name}」に行を追加中… (${++n}/${it.rows.length})`);
+      for (const row of rows) {
+        onProgress(`データテーブル「${it.name}」に行を追加中… (${++n}/${rows.length})`);
         await gcWrite('POST', `${P.dataTable}/${encodeURIComponent(it.id)}/rows`, row);
       }
       return;
@@ -454,9 +481,9 @@ async function verifyItem(spec, it, items) {
       const t = await get(`${P.dataTable}/${encodeURIComponent(it.id)}?expand=schema`);
       const props = t?.schema?.properties || {};
       Object.keys(it.payload.schema.properties).forEach(k => { if (!props[k]) diffs.push(`列「${k}」がありません`); });
-      if (it.rows?.length && it.result === 'created') {
-        const rows = await get(`${P.dataTable}/${encodeURIComponent(it.id)}/rows?pageSize=100&showbrief=true`);
-        const keys = new Set((rows?.entities || []).map(r => r.key));
+      // 作成・行の追加をした表は、設計書の全行が登録されたかを確かめる(途中で失敗した表も含む)
+      if (it.rows?.length && it.result !== 'skipped') {
+        const keys = await tableRowKeys(it.id);
         const missing = it.rows.filter(r => !keys.has(r.key)).length;
         if (missing) diffs.push(`${missing}行が登録されていません`);
       }

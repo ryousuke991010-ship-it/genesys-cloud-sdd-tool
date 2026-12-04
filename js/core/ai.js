@@ -101,7 +101,9 @@ export async function chat({ settings, provider, system, messages }) {
       model,
       messages: [{ role: 'system', content: system }, ...messages]
     });
-    const text = data?.choices?.[0]?.message?.content?.trim();
+    const msg = data?.choices?.[0]?.message;
+    if (msg?.refusal) throw new Error('AIがこの依頼への回答を控えました。言い回しを変えてもう一度お試しください。');
+    const text = typeof msg?.content === 'string' ? msg.content.trim() : '';
     if (!text) throw new Error('AIから本文のない応答が返りました。もう一度お試しください。');
     return text;
   }
@@ -123,13 +125,46 @@ export async function chat({ settings, provider, system, messages }) {
   throw new Error(`未対応のAIです: ${provider}`);
 }
 
-/** 返答の中から最初の```json ... ```ブロック(無ければ最初の{...})を取り出してparseする */
-export function extractJson(text) {
-  const fenced = text.match(/```(?:json)?\s*([\s\S]*?)```/);
-  const candidate = fenced ? fenced[1] : text.slice(text.indexOf('{'), text.lastIndexOf('}') + 1);
-  try {
-    return JSON.parse(candidate);
-  } catch {
-    throw new Error('AIの返答から設計データ(JSON)を読み取れませんでした。もう一度「設計書を作成」を押してください。');
+/** 文字列の外にある、閉じ括弧の直前の余分なカンマだけを除く(文字列の中身は変えない) */
+function stripTrailingCommas(t) {
+  let out = '';
+  let inStr = false;
+  for (let k = 0; k < t.length; k++) {
+    const ch = t[k];
+    if (inStr) {
+      out += ch;
+      if (ch === '\\') { out += t[k + 1] ?? ''; k++; } else if (ch === '"') inStr = false;
+      continue;
+    }
+    if (ch === '"') { inStr = true; out += ch; continue; }
+    if (ch === ',' && /^\s*[}\]]/.test(t.slice(k + 1))) continue;
+    out += ch;
   }
+  return out;
+}
+
+/**
+ * AIの返答からJSONのオブジェクトを1つ取り出す。返答の揺れに備えて、次の順に試す:
+ *   1. ```json のコードブロック(大文字小文字を問わない) 2. 言語名が別・無しのコードブロック 3. 最初の { から最後の } まで
+ * それぞれ、そのままparse → だめなら末尾の余分なカンマだけ除いてparse。オブジェクト({…})だけを受け付ける。
+ * what: 読み取れなかった時の案内に使う名前(例: 設計書、テストシナリオ)
+ */
+export function extractJson(text, what = '設計データ') {
+  const src = String(text ?? '');
+  // 言語名は先読み+後方参照で「取ったら戻さない」形にし、閉じの無い長い返答でも後戻りで遅くならないようにする。
+  // 言語名の後の注記は空白で始まるものだけ。1行の ```json{…}``` も読む
+  const blocks = [...src.matchAll(/```[ \t]*(?:(?=([A-Za-z][A-Za-z0-9_-]*))\1)?(?:[ \t][^\n`]*)?\n?([\s\S]*?)```/g)].map(m => ({ lang: (m[1] || '').toLowerCase(), body: m[2] }));
+  const candidates = [...blocks.filter(b => b.lang === 'json'), ...blocks.filter(b => b.lang !== 'json')].map(b => b.body);
+  const i = src.indexOf('{');
+  const j = src.lastIndexOf('}');
+  if (i >= 0 && j > i) candidates.push(src.slice(i, j + 1));
+  for (const c of candidates) {
+    for (const t of [c.trim(), stripTrailingCommas(c.trim())]) {
+      try {
+        const v = JSON.parse(t);
+        if (v && typeof v === 'object' && !Array.isArray(v)) return v;
+      } catch { /* 次の候補へ */ }
+    }
+  }
+  throw new Error(`AIの返答から${what}(JSON)を読み取れませんでした。もう一度お試しください。`);
 }

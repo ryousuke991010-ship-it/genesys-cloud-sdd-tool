@@ -4,7 +4,7 @@ import { chat, extractJson, configuredProviders, PROVIDERS, modelFor } from '../
 import { getAuthState, onAuthChange } from '../core/genesysAuth.js';
 import { escapeHtml, spinnerHtml, formatDateTime, toast, confirmDialog, setRunState, renderRichText, newId, downloadJson } from '../core/ui.js';
 import { setBusy, navigate, hooks } from '../core/appState.js';
-import { normalizeSpec, lintSpec, diffSpecs, simulateCall, DAY_LABEL } from '../sdd/spec.js';
+import { normalizeSpec, hasSpecContent, lintSpec, diffSpecs, simulateCall, DAY_LABEL } from '../sdd/spec.js';
 import { hearingSystem, specSystem, testCaseSystem, evaluateSystem, avaScenarioSystem, avaUserSimSystem, avaJudgeSystem } from '../sdd/prompts.js';
 import { buildPlan, executePlan, verifyPlan, TYPE_LABEL } from '../sdd/builder.js';
 import { loadAvaGuide, needsAvaKnowledge, SKILLS } from '../sdd/skills.js';
@@ -190,7 +190,9 @@ export async function renderProject(container, id, { setTitle }) {
       const reply = await withAi(toSpecBtn, '設計書を作成中…', async () => ask(specSystem(project, latest()?.spec, await designExtras(latest()?.spec)), convo));
       if (!reply || !alive) return;
       try {
-        project.draftSpec = { spec: normalizeSpec(extractJson(reply)), at: Date.now(), provider: project.provider };
+        const spec = normalizeSpec(extractJson(reply, '設計書'));
+        if (!hasSpecContent(spec)) throw new Error('AIの返答が設計書の形になっていませんでした(業務名・営業時間・キュー・未定事項などが1つもありません)。もう一度「設計書を作成」を押してください。');
+        project.draftSpec = { spec, at: Date.now(), provider: project.provider };
         await save();
         go('design');
       } catch (e) {
@@ -347,12 +349,12 @@ export async function renderProject(container, id, { setTitle }) {
   function planTable(items, withResult) {
     const statusBadge = it => {
       if (withResult) {
-        return { created: '<span class="badge badge-success">作成した</span>', updated: '<span class="badge badge-success">新しい版を反映</span>', skipped: '<span class="badge badge-muted">既存のため触らず</span>', manual: '<span class="badge badge-warn">手作業</span>', error: '<span class="badge badge-danger">失敗</span>' }[it.result] || '';
+        return { created: '<span class="badge badge-success">作成した</span>', updated: it.type === 'dataTable' ? '<span class="badge badge-success">不足の行を追加</span>' : '<span class="badge badge-success">新しい版を反映</span>', skipped: '<span class="badge badge-muted">既存のため触らず</span>', manual: '<span class="badge badge-warn">手作業</span>', error: '<span class="badge badge-danger">失敗</span>' }[it.result] || '';
       }
-      return { create: '<span class="badge badge-accent">作成する</span>', update: '<span class="badge badge-accent">新しい版を反映</span>', exists: '<span class="badge badge-muted">既存(触らない)</span>', manual: '<span class="badge badge-warn">手作業</span>', error: '<span class="badge badge-danger">実行しない</span>' }[it.status] || '';
+      return { create: '<span class="badge badge-accent">作成する</span>', update: it.type === 'dataTable' ? '<span class="badge badge-accent">不足の行を追加</span>' : '<span class="badge badge-accent">新しい版を反映</span>', exists: '<span class="badge badge-muted">既存(触らない)</span>', manual: '<span class="badge badge-warn">手作業</span>', error: '<span class="badge badge-danger">実行しない</span>' }[it.status] || '';
     };
     return `<table class="table"><thead><tr><th>種類</th><th>名前</th><th>${withResult ? '結果' : '計画'}</th><th>補足</th></tr></thead><tbody>
-      ${items.map(it => `<tr><td>${escapeHtml(TYPE_LABEL[it.type])}</td><td>${escapeHtml(it.name)}</td><td>${statusBadge(it)}</td><td class="small ${it.error ? 'fail' : 'muted'}">${escapeHtml(it.error || '')}</td></tr>`).join('')}
+      ${items.map(it => `<tr><td>${escapeHtml(TYPE_LABEL[it.type])}</td><td>${escapeHtml(it.name)}</td><td>${statusBadge(it)}</td><td class="small ${it.error ? 'fail' : 'muted'}">${escapeHtml(it.error || it.note || '')}</td></tr>`).join('')}
     </tbody></table>`;
   }
 
@@ -428,7 +430,8 @@ export async function renderProject(container, id, { setTitle }) {
       planBtn.disabled = true;
       setBusy(true);
       try {
-        const knownIds = new Set(project.builds.flatMap(x => x.items.map(i => i.id)).filter(Boolean));
+        // このアプリが作った(または作ろうとして途中で失敗した)もののIDだけ。既存として触らなかったもののIDは含めない
+        const knownIds = new Set(project.builds.flatMap(x => x.items.filter(i => i.status === 'create' || i.status === 'update').map(i => i.id)).filter(Boolean));
         const items = await buildPlan(v.spec, msg => { if (alive) planArea.innerHTML = `<p>${spinnerHtml(msg)}</p>`; }, knownIds);
         if (!alive) return;
         plan = items;
@@ -449,11 +452,11 @@ export async function renderProject(container, id, { setTitle }) {
       const items = plan.map(i => ({ ...i }));
       const spec = v.spec;
       const targets = items.filter(i => i.status === 'create' || i.status === 'update');
-      const updates = targets.filter(t => t.status === 'update');
+      const updates = targets.filter(t => t.status === 'update' && t.type !== 'dataTable');
       const ok = await confirmDialog({
         title: `Genesys Cloudに${targets.length}件を構築します`,
         bodyHtml: `<p>接続先: <strong>${escapeHtml(gc.region)}</strong> / 設計書 v${v.version}</p>
-          <ul class="confirm-list">${targets.map(t => `<li>${t.status === 'update' ? '<strong>[新しい版]</strong> ' : ''}${escapeHtml(TYPE_LABEL[t.type])}「${escapeHtml(t.name)}」</li>`).join('')}</ul>
+          <ul class="confirm-list">${targets.map(t => `<li>${t.status === 'update' ? (t.type === 'dataTable' ? '<strong>[行を追加]</strong> ' : '<strong>[新しい版]</strong> ') : ''}${escapeHtml(TYPE_LABEL[t.type])}「${escapeHtml(t.name)}」</li>`).join('')}</ul>
           ${updates.length ? `<p class="note warn">「新しい版」の${updates.length}件は、このアプリが前に作ったものを設計書どおりに更新します(フロー・AVAは過去の版が残り、Genesys Cloudの画面で戻せます)。電話番号の割り当てを変えると、すぐに着信の流れが変わります。</p>` : ''}
           <p class="muted small">他で作られた設定は変更しません。作成したものはこのアプリからは削除できません(Genesys Cloudの管理画面で削除します)。</p>`,
         okLabel: `${targets.length}件を構築する`,
@@ -574,7 +577,7 @@ export async function renderProject(container, id, { setTitle }) {
         ask(testCaseSystem(), [{ role: 'user', content: `今日は${new Date().toISOString().slice(0, 10)}です。次の設計書のテストシナリオを作ってください。\n\`\`\`json\n${JSON.stringify(v.spec, null, 2)}\n\`\`\`` }]));
       if (!reply || !alive) return;
       try {
-        const list = extractJson(reply)?.cases;
+        const list = extractJson(reply, 'テストシナリオ')?.cases;
         if (!Array.isArray(list) || !list.length) throw new Error('AIの返答にシナリオが含まれていませんでした。もう一度お試しください。');
         project.testCases = list.map(x => ({
           id: newId('tc'), title: String(x.title || ''), date: String(x.date || ''), time: String(x.time || ''),
@@ -616,7 +619,7 @@ export async function renderProject(container, id, { setTitle }) {
             <p class="small muted">AIがお客様役になってシナリオごとに会話し、期待どおりかを採点します(genesys-ava-skills の評価の考え方)。</p>
             ${sc.length ? `<table class="table"><thead><tr><th>シナリオ</th><th>判定</th></tr></thead><tbody>${sc.map(x => `<tr><td><details><summary>${escapeHtml(x.title)}</summary>
               <p class="small muted">期待: ${escapeHtml(x.expected)}</p>${(x.transcript || []).map(m => `<p class="small"><strong>${m.who === 'user' ? 'お客様' : 'AVA'}:</strong> ${escapeHtml(m.text)}</p>`).join('')}</details></td>
-              <td class="small ${x.pass === true ? 'success' : x.pass === false ? 'fail' : 'muted'}">${x.pass === true ? '✓ 合格' : x.pass === false ? '✕ 不合格' : '未実施'}<br>${escapeHtml(x.reason || '')}</td></tr>`).join('')}</tbody></table>` : ''}
+              <td class="small ${x.pass === true ? 'success' : x.pass === false ? 'fail' : 'muted'}">${x.pass === true ? '✓ 合格' : x.pass === false ? '✕ 不合格' : x.reason ? '未判定' : '未実施'}<br>${escapeHtml(x.reason || '')}</td></tr>`).join('')}</tbody></table>` : ''}
             <div class="bulk-run">
               <button type="button" class="btn btn-ghost" data-gen>シナリオを作成${sc.length ? '(置き換え)' : ''}</button>
               <button type="button" class="btn btn-primary" data-run>自動テストを実行</button>
@@ -674,7 +677,13 @@ export async function renderProject(container, id, { setTitle }) {
       genBtn.addEventListener('click', async () => {
         const reply = await withAi(genBtn, 'シナリオを作成中…', () => ask(avaScenarioSystem(), [{ role: 'user', content: `次のAVAのテストシナリオを5件前後作ってください。\n\`\`\`json\n${JSON.stringify(specAva, null, 2)}\n\`\`\`` }]));
         if (!reply || !alive) return;
-        const list = extractJson(reply)?.scenarios;
+        let list;
+        try {
+          list = extractJson(reply, 'AVAのテストシナリオ')?.scenarios;
+        } catch (e) {
+          toast(e.message, 'error');
+          return;
+        }
         if (!Array.isArray(list) || !list.length) { toast('AIの返答にシナリオが含まれていませんでした。もう一度お試しください。', 'error'); return; }
         project.avaTests[a.name] = { version: a.version, scenarios: list.map(x => ({ title: String(x.title || ''), persona: String(x.persona || ''), goal: String(x.goal || ''), expected: String(x.expected || ''), pass: null })) };
         await save();
@@ -697,8 +706,14 @@ export async function renderProject(container, id, { setTitle }) {
               const r = await ses.turn(said);
               transcript.push({ who: 'ava', text: r.text + (ses.ended ? `(会話終了: ${r.reason || r.next})` : '') });
             }
-            const verdict = extractJson(await ask(avaJudgeSystem(), [{ role: 'user', content: `# シナリオ\n${JSON.stringify(sc)}\n\n# 会話記録\n${transcript.map(m => `${m.who === 'user' ? 'お客様' : 'AVA'}: ${m.text}`).join('\n')}` }]));
-            Object.assign(sc, { transcript, pass: verdict?.pass === true, reason: String(verdict?.reason || '') });
+            const judged = await ask(avaJudgeSystem(), [{ role: 'user', content: `# シナリオ\n${JSON.stringify({ title: sc.title, persona: sc.persona, goal: sc.goal, expected: sc.expected })}\n\n# 会話記録\n${transcript.map(m => `${m.who === 'user' ? 'お客様' : 'AVA'}: ${m.text}`).join('\n')}` }]);
+            let verdict = null;
+            try { verdict = extractJson(judged, '採点結果'); } catch { /* 採点だけ読めなかった: このシナリオは未判定のまま、残りを続ける */ }
+            if (typeof verdict?.pass !== 'boolean') {
+              Object.assign(sc, { transcript, pass: null, reason: 'AIの採点結果を読み取れませんでした。もう一度「自動テストを実行」を押してください。' });
+            } else {
+              Object.assign(sc, { transcript, pass: verdict.pass, reason: String(verdict.reason || '') });
+            }
             await save();
           }
         });

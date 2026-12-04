@@ -73,12 +73,38 @@ function normAction(a) {
   return { action, target: str(a.target) };
 }
 
+const SPEC_KEYS = ['business', 'timeZone', 'hours', 'holidays', 'skills', 'wrapupCodes', 'queues', 'ivr', 'callRouting', 'agents', 'dataTables', 'botFlows', 'ava', 'openQuestions'];
+const isObj = v => Boolean(v) && typeof v === 'object' && !Array.isArray(v);
+const hasSpecKey = v => isObj(v) && SPEC_KEYS.some(k => k in v);
+
+/**
+ * {"spec": {...}} のように1段包まれて返った設計書をほどく。
+ * 設計書の項目名でないキーの下に設計書が1つだけある時に限り、外側にある設計書の項目(openQuestions等)は中に足す。
+ */
+function unwrapSpec(raw) {
+  if (!isObj(raw)) return raw;
+  const inner = Object.entries(raw).filter(([k, v]) => !SPEC_KEYS.includes(k) && hasSpecKey(v));
+  if (inner.length !== 1) return raw;
+  const outer = Object.fromEntries(Object.entries(raw).filter(([k]) => SPEC_KEYS.includes(k)));
+  return { ...outer, ...inner[0][1] };
+}
+
+/** 正規化した設計書に、業務名・営業時間・キュー・未定事項等の中身が1つでもあるか(設計書の形でない返答を見分ける) */
+export function hasSpecContent(spec) {
+  // 決まっていないことは空のまま openQuestions に書く指示なので、未定事項だけの設計書も中身ありとする
+  return Boolean(spec.business.name || spec.business.summary || spec.ivr.greeting || spec.ivr.menu.length
+    || spec.ivr.afterHoursMessage || spec.ivr.holidayMessage || spec.ivr.noInput
+    || ['hours', 'holidays', 'skills', 'wrapupCodes', 'queues', 'agents', 'dataTables', 'botFlows', 'ava', 'openQuestions'].some(k => spec[k].length)
+    || spec.callRouting.numbers.length);
+}
+
 /** AIが返した設計書を、欠けや揺れがあっても扱える形にそろえる(不正値は捨てずに検査で指摘する) */
 export function normalizeSpec(raw) {
-  const s = raw && typeof raw === 'object' ? raw : {};
-  const ivr = s.ivr && typeof s.ivr === 'object' ? s.ivr : {};
+  const s = isObj(unwrapSpec(raw)) ? unwrapSpec(raw) : {};
+  const ivr = isObj(s.ivr) ? s.ivr : {};
+  const biz = typeof s.business === 'string' ? { name: s.business } : s.business;
   return {
-    business: { name: str(s.business?.name), summary: str(s.business?.summary) },
+    business: { name: str(biz?.name), summary: str(biz?.summary) },
     timeZone: str(s.timeZone) || 'Asia/Tokyo',
     hours: (Array.isArray(s.hours) ? s.hours : []).map(h => ({
       name: str(h?.name),
