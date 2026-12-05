@@ -123,6 +123,17 @@ exports.run = async () => {
     assert(st2.status === 'ok', `通常の保存: ${JSON.stringify(st2)}`);
     assert(Object.keys(files).filter(f => f.includes('/conflicts/')).length === 1, '自分の続けての保存では退避しない');
 
+    // 2b) 別の端末が中身を変えずに書き直しただけ(保存時刻 savedAt だけ違い、SHAは変わる)なら、別の端末の変更とみなさない
+    const resave = () => { const d = JSON.parse(files['sdd-projects/prj_a.json']); d.savedAt = '2099-01-01T00:00:00.000Z'; files['sdd-projects/prj_a.json'] = JSON.stringify(d, null, 2); };
+    resave();
+    await editLocal('prj_a', { messages: [{ role: 'user', content: 'この端末の変更2b', at: 3 }] });
+    await page.evaluate(() => window.__sync.pull()); // 書き出し待ちの変更がある間の取り込み
+    const names2b = await page.evaluate(async () => (await window.__store.listProjects()).map(p => `${p.name}:${p.messages?.[0]?.content}`));
+    assert(names2b.length === 1 && names2b[0] === '共有の業務:この端末の変更2b', `書き直しただけの版は取り込まず、写しも作らない: ${names2b}`);
+    const st2b = await flushNow();
+    assert(st2b.status === 'ok' && Object.keys(files).filter(f => f.includes('/conflicts/')).length === 1, `書き直しただけでは退避しない: ${JSON.stringify(st2b)}`);
+    assert(files['sdd-projects/prj_a.json'].includes('この端末の変更2b'), 'この端末の版を保存');
+
     // 書き込む直前に割り込まれた(409)時も、版の確認からやり直して退避する
     await editLocal('prj_a', { messages: [{ role: 'user', content: 'この端末の変更3', at: 4 }] });
     let raced = false;

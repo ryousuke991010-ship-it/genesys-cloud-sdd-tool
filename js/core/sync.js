@@ -13,7 +13,8 @@
  *     別の端末の変更とみなす。その版を conflicts/ に退避してから上書きする(削除の前も同じ)。退避先は読み込み対象の外。
  *   取り込み: まだ書き出していない変更(タブを閉じても残るよう、この端末に記録する)があるプロジェクトに、保存先の
  *     別の版が来たら、手元の版を「(この端末の未保存の変更)」という別のプロジェクトとして残してから取り込む。
- *     「前回の同期から保存先が変わったか」は、GitHubはSHA、フォルダは中身のSHA-256で判定する(時計のずれに左右されない)。
+ *     「前回の同期から保存先が変わったか」は、GitHubはSHA(違っても中身のSHA-256が同じなら変わっていない)、
+ *     フォルダは中身のSHA-256で判定する(時計のずれに左右されない。保存時刻だけの書き直しは変更とみなさない)。
  *   書き出し(フォルダ): GitHubと同じく、保存先の中身が元の版から変わっていたら conflicts/ サブフォルダに退避してから上書きする。
  */
 import { loadSettings, saveSettings, listProjects, getProject, saveProject, putProjectRaw, setChangeHook, getMeta, setMeta } from './store.js';
@@ -68,7 +69,7 @@ async function digest(text) {
   return [...new Uint8Array(buf)].map(b => b.toString(16).padStart(2, '0')).join('');
 }
 /**
- * フォルダの「元の版」に使う中身の要約。このアプリのファイルは保存時刻(savedAt)を除いたプロジェクト部分だけにかける
+ * 「元の版」に使う中身の要約。このアプリのファイルは保存時刻(savedAt)を除いたプロジェクト部分だけにかける
  * (中身が同じまま書き直しただけで「別の端末の変更」と誤判定しないため)。それ以外のファイルは全文にかける。
  */
 async function contentHash(text) {
@@ -257,44 +258,63 @@ const github = {
     const meta = await github.call('GET', `${github.path(g, id)}?ref=${encodeURIComponent(g.branch)}`, { accept: 'object' }, g);
     return meta?.sha || undefined;
   },
-  /* 元の版(最後に読んだ・書いたSHA)。保存先(オーナー/リポジトリ/ブランチ/フォルダ)ごとに、この端末にだけ持つ */
+  /* 元の版(最後に読んだ・書いたファイルのSHAと、中身の要約)。保存先(オーナー/リポジトリ/ブランチ/フォルダ)ごとに、この端末にだけ持つ。
+   * SHAは保存時刻(savedAt)を含むファイル全体にかかるため、SHAが違っても中身の要約が同じなら、別の端末が中身を変えずに書き直しただけとみなす */
   baseKey(g, id) { return `${g.owner}/${g.repo}@${g.branch}:${(g.dir || '').replace(/^\/+|\/+$/g, '')}:${id}`; },
   async bases() {
     if (!github.baseCache) github.baseCache = (await getMeta('githubBase')) || {};
     return github.baseCache;
   },
-  async setBase(g, id, sha) {
+  /** { sha, hash }。以前の版で記録したもの(SHAの文字列だけ)は hash なしとして読む */
+  async base(g, id) {
+    const v = (await github.bases())[github.baseKey(g, id)];
+    return typeof v === 'string' ? { sha: v, hash: null } : { sha: v?.sha || null, hash: v?.hash || null };
+  },
+  async setBase(g, id, sha, hash = null) {
     const b = await github.bases();
-    if (sha) b[github.baseKey(g, id)] = sha; else delete b[github.baseKey(g, id)];
+    if (sha) b[github.baseKey(g, id)] = { sha, hash }; else delete b[github.baseKey(g, id)];
     await setMeta('githubBase', b);
   },
   /** pull で保存先の版を手元に取り込んだ(または同じ版だった)時に呼ぶ */
   async markSynced(id) {
     const g = github.cfg();
-    const sha = github.seen.get(id);
-    if (sha) await github.setBase(g, id, sha);
+    const v = github.seen.get(id);
+    if (v) await github.setBase(g, id, v.sha, v.hash);
   },
   seen: new Map(),
   conflicts: [],
   /** 直前の readAll で見た版が、前回この端末が同期した版から: 'unchanged' / 'changed' / 'unknown'(元の版の記録なし) */
   async remoteState(id) {
-    const sha = github.seen.get(id);
-    const base = (await github.bases())[github.baseKey(github.cfg(), id)];
-    return !sha || !base ? 'unknown' : sha === base ? 'unchanged' : 'changed';
+    const v = github.seen.get(id);
+    const base = await github.base(github.cfg(), id);
+    if (!v || !base.sha) return 'unknown';
+    if (v.sha === base.sha || (base.hash && v.hash === base.hash)) return 'unchanged';
+    return 'changed';
+  },
+  /** 保存先の版(SHA)が元の版と違う時、中身まで違うか。違えば退避が要る。読んだ中身の要約も返す */
+  async diverged(g, id, sha) {
+    const base = await github.base(g, id);
+    if (sha === base.sha) return { diverged: false };
+    const text = await github.call('GET', `${github.path(g, id)}?ref=${encodeURIComponent(g.branch)}`, { accept: 'raw' }, g);
+    if (text == null) return { diverged: false }; // 確認の間に消された: 退避するものがない
+    const hash = await contentHash(text);
+    return { diverged: !(base.hash && hash === base.hash), text, hash };
   },
   async write(project) {
     const g = github.cfg();
-    const body = sha => ({ message: `SDD: 「${project.name}」を保存`, content: b64encode(fileText(project)), branch: g.branch, ...(sha ? { sha } : {}) });
+    const text = fileText(project);
+    const hash = await contentHash(text);
+    const body = sha => ({ message: `SDD: 「${project.name}」を保存`, content: b64encode(text), branch: g.branch, ...(sha ? { sha } : {}) });
     const attempt = async () => {
       const current = await github.sha(g, project.id);
-      const base = (await github.bases())[github.baseKey(g, project.id)];
-      if (current && current !== base) {
-        await github.backupIfDiverged(g, project);
-        // 退避は済んだ: この後の保存が失敗して再実行されても、同じ版を何度も退避しない
-        await github.setBase(g, project.id, current);
+      if (current) {
+        const d = await github.diverged(g, project.id, current);
+        if (d.diverged) await github.backupIfDiverged(g, project, d.text);
+        // 退避は済んだ(または中身が同じだった): この後の保存が失敗して再実行されても、同じ版を何度も退避しない
+        if (d.text != null) await github.setBase(g, project.id, current, d.hash);
       }
       const res = await github.call('PUT', github.path(g, project.id), { body: body(current) }, g);
-      await github.setBase(g, project.id, res?.content?.sha);
+      await github.setBase(g, project.id, res?.content?.sha, hash);
     };
     try {
       await attempt();
@@ -305,9 +325,7 @@ const github = {
     }
   },
   /** 保存先の版が手元の版と違う(別の端末で更新された)なら、上書きする前に conflicts/ へ退避する */
-  async backupIfDiverged(g, project) {
-    const text = await github.call('GET', `${github.path(g, project.id)}?ref=${encodeURIComponent(g.branch)}`, { accept: 'raw' }, g);
-    if (text == null) return; // 確認の間に消された: 退避するものがない(本体の保存は409/422で版の確認からやり直す)
+  async backupIfDiverged(g, project, text) {
     let remote = null;
     try { remote = parseFile(text); } catch { /* このアプリの形式でなければ退避して残す */ }
     if (remote && (remote.updatedAt || 0) === (project.updatedAt || 0)) return; // 同じ版(この端末が書いたもの)
@@ -325,15 +343,13 @@ const github = {
     const sha = await github.sha(g, id);
     if (sha) {
       // 最後に見た版から別の端末で更新されていたら、消す前に退避する(この端末はその変更を見ていない)
-      if (sha !== (await github.bases())[github.baseKey(g, id)]) {
-        const text = await github.call('GET', `${github.path(g, id)}?ref=${encodeURIComponent(g.branch)}`, { accept: 'raw' }, g);
-        if (text != null) {
-          let name = id;
-          try { name = parseFile(text)?.name || id; } catch { /* 名前が読めなくても退避する */ }
-          const path = await github.putBackup(g, id, text, `SDD: 「${name}」を削除する前に、別の端末の版を退避`);
-          github.conflicts.push({ text: `「${name}」: 削除する前に、別の端末で更新された版を ${path} に退避しました` });
-          await github.setBase(g, id, sha); // 削除が失敗して再実行されても、同じ版を何度も退避しない
-        }
+      const { diverged, text, hash } = await github.diverged(g, id, sha);
+      if (diverged) {
+        let name = id;
+        try { name = parseFile(text)?.name || id; } catch { /* 名前が読めなくても退避する */ }
+        const path = await github.putBackup(g, id, text, `SDD: 「${name}」を削除する前に、別の端末の版を退避`);
+        github.conflicts.push({ text: `「${name}」: 削除する前に、別の端末で更新された版を ${path} に退避しました` });
+        await github.setBase(g, id, sha, hash); // 削除が失敗して再実行されても、同じ版を何度も退避しない
       }
       await github.call('DELETE', github.path(g, id), { body: { message: `SDD: プロジェクト ${id} を削除`, sha, branch: g.branch } }, g);
     }
@@ -349,8 +365,9 @@ const github = {
     // フォルダ直下の .json だけを読む(サブフォルダ・他の形式・このアプリの形式でないJSONは無視する)
     for (const f of list.filter(x => x.type === 'file' && x.name.endsWith('.json'))) {
       try {
-        const p = parseFile(await github.call('GET', `${github.path(g, null)}${encodeURIComponent(f.name)}?ref=${encodeURIComponent(g.branch)}`, { accept: 'raw' }, g));
-        if (p && f.name === fileName(p.id)) { out.push(p); github.seen.set(p.id, f.sha); }
+        const text = await github.call('GET', `${github.path(g, null)}${encodeURIComponent(f.name)}?ref=${encodeURIComponent(g.branch)}`, { accept: 'raw' }, g);
+        const p = parseFile(text);
+        if (p && f.name === fileName(p.id)) { out.push(p); github.seen.set(p.id, { sha: f.sha, hash: await contentHash(text) }); }
       } catch { /* このアプリのファイルでないものは無視 */ }
     }
     return out;
