@@ -90,6 +90,32 @@ exports.run = async () => {
     assert((await file()) === null, '削除は保存先に反映');
     assert((await conflicts()).some(t => t.includes('消される前の別の端末の変更')) && st5.message.includes('削除する前に'), `消す前に退避して知らせる: ${JSON.stringify(st5)}`);
 
+    // 6) 同期サービスがぶつかった時に作る名前の違う写し: 自動では読まずに知らせ、選べば別のプロジェクトとして取り込む
+    const appText = (id, content) => JSON.stringify({ format: 'gc-sdd-project', version: 1, project: { id, name: '写しの業務', phase: 'hearing', updatedAt: 5, messages: [{ role: 'user', content, at: 1 }], specVersions: [], builds: [], testCases: [], evaluations: [] } });
+    await page.evaluate(async ({ a, b }) => { await window.__fs.write('prj_g.json', a); await window.__fs.write('prj_g (1).json', b); }, { a: appText('prj_g', '本体の版'), b: appText('prj_g', '写しの版') });
+    await page.evaluate(() => window.__sync.pull());
+    const st6 = await page.evaluate(() => window.__sync.getSyncState());
+    assert(st6.status === 'conflict' && st6.message.includes('prj_g (1).json') && st6.message.includes('設定画面'), `写しがあることを知らせる: ${JSON.stringify(st6)}`);
+    const list6 = await page.evaluate(async () => (await window.__store.listProjects()).filter(p => p.id.startsWith('prj_g')).map(p => `${p.id}:${p.messages[0].content}`));
+    assert(list6.length === 1 && list6[0] === 'prj_g:本体の版', `写しは自動では読まない: ${list6}`);
+    await page.evaluate(() => window.__sync.acknowledgeSync());
+    await page.evaluate(() => window.__sync.pull());
+    assert((await page.evaluate(() => window.__sync.getSyncState().status)) === 'ok', '同じ写しは何度も知らせない');
+
+    await page.click('#settingsBtn');
+    await page.waitForSelector('#folderCopies [data-import-copy="prj_g (1).json"]');
+    await page.click('#folderCopies [data-import-copy="prj_g (1).json"]');
+    await page.waitForSelector('#folderCopies .badge-success');
+    const list6b = await page.evaluate(async () => (await window.__store.listProjects()).map(p => `${p.name}:${p.messages[0].content}`));
+    assert(list6b.includes('写しの業務(写し: prj_g (1).json):写しの版') && list6b.includes('写しの業務:本体の版'), `写しを別のプロジェクトとして取り込む: ${list6b}`);
+    assert((await page.evaluate(() => window.__fs.read('prj_g (1).json'))).includes('写しの版'), '写しのファイルには触らない');
+    assert((await page.textContent('#nav')).includes('(写し: prj_g (1).json)'), '取り込んだプロジェクトを一覧に出す');
+    // 写しの中身が変わったら、もう一度知らせる
+    await page.evaluate(async b => window.__fs.write('prj_g (1).json', b), appText('prj_g', '写しの版2'));
+    await page.evaluate(() => window.__sync.pull());
+    assert((await page.evaluate(() => window.__sync.getSyncState().message)).includes('prj_g (1).json'), '中身の変わった写しは改めて知らせる');
+    await page.evaluate(() => window.__sync.acknowledgeSync());
+
     assert(!errors.length, `コンソールエラー: ${errors.join(' | ')}`);
   } finally {
     await close();

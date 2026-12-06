@@ -4,7 +4,7 @@ import { PROVIDERS } from '../core/ai.js';
 import { REGIONS, login, isValidClientId, getAuthState } from '../core/genesysAuth.js';
 import { getMe } from '../core/gcApi.js';
 import { escapeHtml, toast, downloadJson, confirmDialog, setRunState, spinnerHtml, formatDateTime } from '../core/ui.js';
-import { MODES, storageSettings, switchMode, pickFolder, currentFolderName, checkGithub, folderSupported, getSyncState, onSyncChange, requestPersist } from '../core/sync.js';
+import { MODES, storageSettings, switchMode, pickFolder, currentFolderName, checkGithub, folderSupported, getSyncState, onSyncChange, requestPersist, listFolderCopies, importFolderCopy } from '../core/sync.js';
 import { hooks } from '../core/appState.js';
 
 export function renderSettings(container, { onChange }) {
@@ -147,6 +147,14 @@ function storageOption(id, title, desc, disabled = false, recommended = false) {
     <p class="small muted">${escapeHtml(desc)}</p></label>`;
 }
 
+/** フォルダで見つかった名前の違う写し(同期サービスがぶつかった時に作るもの)の一覧 */
+function copiesHtml(copies) {
+  if (!copies.length) return '';
+  return `<div class="note warn" id="folderCopies"><p class="small"><strong>名前の違う写しが見つかりました</strong>(OneDrive等の同期サービスが、2台で同時に保存した時に作ることがあります)。自動では読み込みません。中身を確かめたい時は別のプロジェクトとして取り込めます。写しのファイルはこのアプリでは消さないので、不要なら自分で削除してください。</p>
+    <ul class="small">${copies.map(c => `<li><code>${escapeHtml(c.name)}</code> 「${escapeHtml(c.projectName)}」${c.updatedAt ? `(更新 ${escapeHtml(formatDateTime(c.updatedAt))})` : ''}
+      ${c.imported ? '<span class="badge badge-success">取り込み済み</span>' : `<button type="button" class="btn btn-small btn-ghost" data-import-copy="${escapeHtml(c.name)}">別のプロジェクトとして取り込む</button>`}</li>`).join('')}</ul></div>`;
+}
+
 /** 保存先の選択・設定・切り替え */
 function wireStorage(container, { onChange }) {
   const card = container.querySelector('#storageCard');
@@ -181,7 +189,20 @@ function wireStorage(container, { onChange }) {
       folderName = await currentFolderName();
       cfgArea.innerHTML = `<div class="row"><span>保存するフォルダ: <strong>${folderName ? escapeHtml(folderName) : '未選択'}</strong></span>
         <button type="button" class="btn btn-small btn-ghost" id="pickFolder">${folderName ? 'フォルダを変える' : 'フォルダを選ぶ'}</button></div>
-        <p class="small muted">プロジェクトごとに <code>prj_….json</code> が保存されます。フォルダの中の他のファイルには触りません。ブラウザを開き直した時は、上部の「保存」ボタンでアクセスを再開します。</p>`;
+        <p class="small muted">プロジェクトごとに <code>prj_….json</code> が保存されます。フォルダの中の他のファイルには触りません。ブラウザを開き直した時は、上部の「保存」ボタンでアクセスを再開します。</p>
+        ${copiesHtml(saved.mode === 'folder' ? listFolderCopies() : [])}`;
+      cfgArea.querySelectorAll('[data-import-copy]').forEach(btn => btn.addEventListener('click', async () => {
+        btn.disabled = true;
+        try {
+          const p = await importFolderCopy(btn.dataset.importCopy);
+          toast(`「${p.name}」として取り込みました`, 'success');
+          await hooks.refreshNav();
+          await renderCfg();
+        } catch (e) {
+          toast(e.message, 'error');
+          btn.disabled = false;
+        }
+      }));
       cfgArea.querySelector('#pickFolder').addEventListener('click', async () => {
         try {
           await pickFolder();

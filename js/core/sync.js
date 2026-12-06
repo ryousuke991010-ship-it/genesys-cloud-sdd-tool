@@ -111,12 +111,26 @@ const folder = {
     folderHandle = h;
     folder.baseCache = {};
     await setMeta('folderBase', {}); // 別のフォルダを選んだら、元の版の記録は使えない
+    folder.copies = [];
+    await setMeta('folderCopies', {});
     return h;
   },
   /* 元の版: 最後に読んだ・書いたファイルの中身の要約(SHA-256)。日時に頼らず「前回の同期から変わったか」を判定する */
   baseCache: null,
   seen: new Map(),
   conflicts: [],
+  /* 名前の違う写し(同期サービスがぶつかった時に作る「prj_x (1).json」等)。読み込みの対象にはせず、知らせて利用者が取り込むか選ぶ */
+  copies: [],
+  /** 写しの知らせ: まだ知らせていない写し(名前と中身の要約で区別)だけを知らせ、知らせた・取り込んだことを覚える */
+  async noticeCopies() {
+    const known = (await getMeta('folderCopies')) || {};
+    const fresh = folder.copies.filter(c => known[c.name]?.hash !== c.hash);
+    folder.copies.forEach(c => { c.imported = known[c.name]?.hash === c.hash && !!known[c.name]?.imported; });
+    if (!fresh.length) return [];
+    fresh.forEach(c => { known[c.name] = { hash: c.hash, imported: false }; });
+    await setMeta('folderCopies', known);
+    return fresh.map(c => ({ text: `フォルダに「${c.projectName}」の写し ${c.name} があります(同期サービスが同時編集の時に作った可能性があります)。設定画面の保存先から別のプロジェクトとして取り込めます` }));
+  },
   async bases() {
     if (!folder.baseCache) folder.baseCache = (await getMeta('folderBase')) || {};
     return folder.baseCache;
@@ -181,17 +195,34 @@ const folder = {
   async readAll() {
     const h = await folder.ready();
     const out = [];
+    const copies = [];
     folder.seen.clear();
-    // フォルダ直下の .json だけを読む(conflicts/ などのサブフォルダ・他の形式・名前の違う写しは読まない)
+    // フォルダ直下の .json だけを読む(conflicts/ などのサブフォルダ・他の形式は読まない。名前の違う写しは取り込まずに一覧にする)
     for await (const [name, entry] of h.entries()) {
       if (entry.kind !== 'file' || !name.endsWith('.json')) continue;
       try {
         const text = await (await entry.getFile()).text();
         const p = parseFile(text);
         if (p && name === fileName(p.id)) { out.push(p); folder.seen.set(p.id, await contentHash(text)); }
+        else if (p) copies.push({ name, id: p.id, projectName: p.name, updatedAt: p.updatedAt || 0, hash: await contentHash(text) });
       } catch { /* このアプリのファイルでないものは無視 */ }
     }
+    folder.copies = copies.sort((a, b) => a.name.localeCompare(b.name));
     return out;
+  },
+  /** 写しを別のプロジェクトとして手元に取り込む(写しのファイルには触らない) */
+  async importCopy(name) {
+    const h = await folder.ready();
+    const text = await folder.readText(h, name);
+    const p = text == null ? null : parseFile(text);
+    if (!p || name === fileName(p.id)) throw new Error(`写し ${name} が見つかりません(移動・削除された可能性があります)。`);
+    const saved = await saveProject({ ...p, id: copyId(p.id), name: `${p.name}(写し: ${name})` });
+    const known = (await getMeta('folderCopies')) || {};
+    known[name] = { hash: await contentHash(text), imported: true };
+    await setMeta('folderCopies', known);
+    const c = folder.copies.find(x => x.name === name);
+    if (c) c.imported = true;
+    return saved;
   },
   async ready() {
     const h = await folder.handle();
@@ -487,6 +518,7 @@ export async function pull() {
       // 取り込んだ・同じ版だった時だけ「元の版」とする(手元の方が新しい時は、手元が保存先の版から作られたとは限らない)
       if (b.markSynced && (remoteNewer || (p.updatedAt || 0) === (local.updatedAt || 0))) await b.markSynced(p.id);
     }
+    if (b.noticeCopies) unackedConflicts.push(...await b.noticeCopies());
     await persistPending();
     if (!showConflicts()) setState({ status: pending.size ? 'pending' : 'ok', message: pending.size ? '保存先への書き出しを待っています' : '保存先と同期済み', at: Date.now() });
     return { pulled, remote: remote.length };
@@ -523,6 +555,9 @@ export async function currentFolderName() {
   return h ? h.name || '(名前のないフォルダ)' : '';
 }
 export const checkGithub = g => github.check(g);
+/** フォルダで見つかった名前の違う写し(直前の読み込み時点)。[{ name, projectName, updatedAt, imported }] */
+export const listFolderCopies = () => (currentMode() === 'folder' ? folder.copies.map(({ name, projectName, updatedAt, imported }) => ({ name, projectName, updatedAt, imported: !!imported })) : []);
+export const importFolderCopy = name => folder.importCopy(name);
 
 /** フォルダの許可が切れた時(再読み込み後など)。ボタン押下の中で呼ぶ必要がある */
 export async function resumeFolderAccess() {
