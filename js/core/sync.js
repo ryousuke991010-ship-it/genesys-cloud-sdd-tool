@@ -92,6 +92,10 @@ function parseFile(text) {
 
 /* ---------- PCのフォルダ ---------- */
 let folderHandle = null; // 一度選んだ・読み込んだフォルダはメモリに持ち、毎回データベースから読み直さない
+let folderCandidate = null; // 使用中のフォルダを変える時に選んだ新しいフォルダ。切り替えを確定するまで書き出し先にしない
+async function sameEntry(a, b) {
+  try { return typeof a?.isSameEntry === 'function' && await a.isSameEntry(b); } catch { return false; }
+}
 const folder = {
   async handle() {
     if (!folderHandle) folderHandle = (await getMeta('folderHandle')) || null;
@@ -105,15 +109,26 @@ const folder = {
     if (p !== 'granted' && ask) p = await h.requestPermission(opts);
     return p;
   },
+  /**
+   * フォルダを選ぶ。同じフォルダを選び直した時は元の版の記録を保つ(自分の版を別の端末の変更と誤って退避しない)。
+   * フォルダ保存中に別のフォルダを選んだ時は候補にとどめ、switchMode で切り替えを確定するまで今のフォルダに書き出す。
+   */
   async pick() {
     const h = await window.showDirectoryPicker({ id: 'gc-sdd', mode: 'readwrite' });
+    const cur = await folder.handle();
+    if (cur && await sameEntry(cur, h)) { folderCandidate = null; return h; }
+    if (cur && currentMode() === 'folder') { folderCandidate = h; return h; }
+    folderCandidate = null;
+    await folder.commit(h);
+    return h;
+  },
+  async commit(h) {
     await setMeta('folderHandle', h);
     folderHandle = h;
     folder.baseCache = {};
     await setMeta('folderBase', {}); // 別のフォルダを選んだら、元の版の記録は使えない
     folder.copies = [];
     await setMeta('folderCopies', {});
-    return h;
   },
   /* 元の版: 最後に読んだ・書いたファイルの中身の要約(SHA-256)。日時に頼らず「前回の同期から変わったか」を判定する */
   baseCache: null,
@@ -448,7 +463,13 @@ const copyId = id => `${id}_copy_${Date.now().toString(36)}${Math.random().toStr
 const unackedConflicts = [];
 
 /** 予約されている書き出しを今すぐ行う */
+let running = null; // 実行中の書き出し(切り替えの前に終わるのを待つため)
 export async function flush() {
+  while (running) await running.catch(() => {});
+  running = flushOnce();
+  try { return await running; } finally { running = null; }
+}
+async function flushOnce() {
   clearTimeout(timer);
   const mode = currentMode();
   const b = backend(mode);
@@ -539,6 +560,20 @@ export async function pushAll() {
 /** 保存先を切り替える: 保存先を読み(新しい方を取り込み)、手元の全件を書き出す */
 export async function switchMode(storage) {
   const sameMode = storageSettings().mode === storage.mode;
+  if (folderCandidate) {
+    const next = folderCandidate;
+    folderCandidate = null;
+    if (storage.mode === 'folder') {
+      if (sameMode) {
+        await flush(); // 書き出し中・書き出し待ちの変更は、切り替える前に今のフォルダへ書き出す
+        if (state.status === 'error' || state.status === 'needsPermission') {
+          folderCandidate = next; // 選んだフォルダは覚えたまま、切り替えを中止する
+          throw new Error(`今のフォルダへの書き出しに失敗したため、フォルダの切り替えを中止しました(${state.message})。アクセスを再開してからもう一度切り替えてください。`);
+        }
+      }
+      await folder.commit(next);
+    }
+  }
   saveStorageSettings(storage);
   // 同じ方式のまま「今すぐ同期する」時は、書き出し待ちを消さない(取り込みで手元の未書き出しの変更を守るため)
   if (!sameMode) pending.clear();
@@ -554,6 +589,8 @@ export async function currentFolderName() {
   const h = await folder.handle();
   return h ? h.name || '(名前のないフォルダ)' : '';
 }
+/** 切り替えを待っている新しいフォルダの名前(無ければ空) */
+export const candidateFolderName = () => (folderCandidate ? folderCandidate.name || '(名前のないフォルダ)' : '');
 export const checkGithub = g => github.check(g);
 /** フォルダで見つかった名前の違う写し(直前の読み込み時点)。[{ name, projectName, updatedAt, imported }] */
 export const listFolderCopies = () => (currentMode() === 'folder' ? folder.copies.map(({ name, projectName, updatedAt, imported }) => ({ name, projectName, updatedAt, imported: !!imported })) : []);

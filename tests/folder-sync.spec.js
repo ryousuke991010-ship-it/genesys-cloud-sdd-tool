@@ -21,7 +21,7 @@ exports.run = async () => {
       window.showDirectoryPicker = async () => (await navigator.storage.getDirectory()).getDirectoryHandle('sdd', { create: true });
       window.__store = await import('./js/core/store.js');
       window.__sync = await import('./js/core/sync.js');
-      const dir = () => window.showDirectoryPicker();
+      const dir = async () => (await navigator.storage.getDirectory()).getDirectoryHandle('sdd', { create: true }); // 7b で選ぶフォルダを変えても、元のフォルダを読む
       window.__fs = {
         async read(name) { try { return await (await (await (await dir()).getFileHandle(name)).getFile()).text(); } catch { return null; } },
         async write(name, text) { const w = await (await (await dir()).getFileHandle(name, { create: true })).createWritable(); await w.write(text); await w.close(); },
@@ -115,6 +115,30 @@ exports.run = async () => {
     await page.evaluate(() => window.__sync.pull());
     assert((await page.evaluate(() => window.__sync.getSyncState().message)).includes('prj_g (1).json'), '中身の変わった写しは改めて知らせる');
     await page.evaluate(() => window.__sync.acknowledgeSync());
+
+    // 7a) 同じフォルダを選び直しても、元の版の記録を保つ(自分の版を別の端末の変更として退避しない)
+    const conflictsBefore = (await conflicts()).length;
+    await page.evaluate(() => window.__sync.pickFolder());
+    await page.evaluate(async () => { const p = await window.__store.getProject('prj_g'); await window.__store.saveProject({ ...p, messages: [{ role: 'user', content: '選び直した後の変更', at: 4 }] }); });
+    const st7a = await flush();
+    assert(st7a.status === 'ok' && (await conflicts()).length === conflictsBefore, `同じフォルダの選び直しで自分の版を退避しない: ${JSON.stringify(st7a)}`);
+
+    // 7b) 「フォルダを変える」: 切り替えを押すまでは今のフォルダに保存し、押したら新しいフォルダへ書き出す
+    await page.evaluate(() => { window.showDirectoryPicker = async () => (await navigator.storage.getDirectory()).getDirectoryHandle('sdd2', { create: true }); });
+    const read2 = name => page.evaluate(async name => { try { return await (await (await (await (await navigator.storage.getDirectory()).getDirectoryHandle('sdd2')).getFileHandle(name)).getFile()).text(); } catch { return null; } }, name);
+    await page.click('#pickFolder');
+    await page.waitForSelector('#folderPendingNote');
+    assert((await page.textContent('#storageConfig strong')) === 'sdd2' && (await page.textContent('#storageApply')) === 'このフォルダに切り替える', '選んだフォルダと、切り替えが必要なことを示す');
+    await page.evaluate(async () => { const p = await window.__store.getProject('prj_g'); await window.__store.saveProject({ ...p, messages: [{ role: 'user', content: '切り替え前の変更', at: 5 }] }); });
+    await flush();
+    assert((await page.evaluate(() => window.__fs.read('prj_g.json'))).includes('切り替え前の変更') && (await read2('prj_g.json')) === null, '切り替えを押すまでは今のフォルダに保存する');
+    await page.evaluate(async () => { const p = await window.__store.getProject('prj_g'); await window.__store.saveProject({ ...p, messages: [{ role: 'user', content: '切り替え直前の変更', at: 6 }] }); });
+    await page.click('#storageApply');
+    await page.click('.modal [data-act="ok"]');
+    await page.waitForFunction(() => (document.querySelector('#toast')?.textContent || '').includes('同期しました'));
+    assert((await page.evaluate(() => window.__fs.read('prj_g.json'))).includes('切り替え直前の変更'), '書き出し待ちの変更は切り替える前に今のフォルダへ書き出す');
+    assert((await read2('prj_g.json'))?.includes('切り替え直前の変更'), '切り替えたら新しいフォルダへ書き出す');
+    assert((await page.evaluate(() => window.__sync.currentFolderName())) === 'sdd2', '新しいフォルダを使う');
 
     assert(!errors.length, `コンソールエラー: ${errors.join(' | ')}`);
   } finally {

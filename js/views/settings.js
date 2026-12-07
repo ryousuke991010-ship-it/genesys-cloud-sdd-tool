@@ -4,7 +4,7 @@ import { PROVIDERS } from '../core/ai.js';
 import { REGIONS, login, isValidClientId, getAuthState } from '../core/genesysAuth.js';
 import { getMe } from '../core/gcApi.js';
 import { escapeHtml, toast, downloadJson, confirmDialog, setRunState, spinnerHtml, formatDateTime } from '../core/ui.js';
-import { MODES, storageSettings, switchMode, pickFolder, currentFolderName, checkGithub, folderSupported, getSyncState, onSyncChange, requestPersist, listFolderCopies, importFolderCopy } from '../core/sync.js';
+import { MODES, storageSettings, switchMode, pickFolder, currentFolderName, checkGithub, folderSupported, getSyncState, onSyncChange, requestPersist, listFolderCopies, importFolderCopy, candidateFolderName } from '../core/sync.js';
 import { hooks } from '../core/appState.js';
 
 export function renderSettings(container, { onChange }) {
@@ -164,6 +164,7 @@ function wireStorage(container, { onChange }) {
   const saved = storageSettings();
   const draft = { mode: saved.mode, github: { ...saved.github } };
   let folderName = '';
+  let nextFolder = ''; // フォルダ保存中に選んだ新しいフォルダ(切り替えを押すまでは今のフォルダに保存する)
   let githubChecked = saved.mode === 'github';
 
   const showStatus = async () => {
@@ -176,8 +177,8 @@ function wireStorage(container, { onChange }) {
 
   const refresh = () => {
     card.querySelectorAll('.storage-option').forEach(o => o.classList.toggle('selected', o.querySelector('input').value === draft.mode));
-    const same = draft.mode === saved.mode && (draft.mode !== 'github' || JSON.stringify(draft.github) === JSON.stringify(saved.github));
-    applyBtn.textContent = same ? (draft.mode === 'browser' ? '使用中' : '今すぐ同期する') : 'この保存先に切り替える';
+    const same = draft.mode === saved.mode && !(draft.mode === 'folder' && nextFolder) && (draft.mode !== 'github' || JSON.stringify(draft.github) === JSON.stringify(saved.github));
+    applyBtn.textContent = same ? (draft.mode === 'browser' ? '使用中' : '今すぐ同期する') : draft.mode === 'folder' && nextFolder && saved.mode === 'folder' ? 'このフォルダに切り替える' : 'この保存先に切り替える';
     setRunState(applyBtn,
       draft.mode === 'folder' && !folderName ? '保存するフォルダを選ぶ'
         : draft.mode === 'github' && !githubChecked ? '「接続を確認」を押す'
@@ -187,8 +188,10 @@ function wireStorage(container, { onChange }) {
   const renderCfg = async () => {
     if (draft.mode === 'folder') {
       folderName = await currentFolderName();
-      cfgArea.innerHTML = `<div class="row"><span>保存するフォルダ: <strong>${folderName ? escapeHtml(folderName) : '未選択'}</strong></span>
+      nextFolder = candidateFolderName();
+      cfgArea.innerHTML = `<div class="row"><span>保存するフォルダ: <strong>${nextFolder ? escapeHtml(nextFolder) : folderName ? escapeHtml(folderName) : '未選択'}</strong></span>
         <button type="button" class="btn btn-small btn-ghost" id="pickFolder">${folderName ? 'フォルダを変える' : 'フォルダを選ぶ'}</button></div>
+        ${nextFolder ? `<p class="small" id="folderPendingNote">「このフォルダに切り替える」を押すまでは、今のフォルダ「${escapeHtml(folderName)}」に保存します。</p>` : ''}
         <p class="small muted">プロジェクトごとに <code>prj_….json</code> が保存されます。フォルダの中の他のファイルには触りません。ブラウザを開き直した時は、上部の「保存」ボタンでアクセスを再開します。</p>
         ${copiesHtml(saved.mode === 'folder' ? listFolderCopies() : [])}`;
       cfgArea.querySelectorAll('[data-import-copy]').forEach(btn => btn.addEventListener('click', async () => {
@@ -257,7 +260,7 @@ function wireStorage(container, { onChange }) {
 
   card.querySelectorAll('[name="storageMode"]').forEach(r => r.addEventListener('change', () => { draft.mode = r.value; renderCfg(); }));
   applyBtn.addEventListener('click', async () => {
-    const target = draft.mode === 'folder' ? `フォルダ「${folderName}」` : draft.mode === 'github' ? `GitHub ${draft.github.owner}/${draft.github.repo}(${draft.github.branch} / ${draft.github.dir || 'ルート'})` : 'このブラウザだけ';
+    const target = draft.mode === 'folder' ? `フォルダ「${nextFolder || folderName}」` : draft.mode === 'github' ? `GitHub ${draft.github.owner}/${draft.github.repo}(${draft.github.branch} / ${draft.github.dir || 'ルート'})` : 'このブラウザだけ';
     if (draft.mode !== 'browser') {
       const ok = await confirmDialog({
         title: `保存先: ${target}`,
