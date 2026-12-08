@@ -280,7 +280,66 @@ export function lintSpec(spec) {
   return issues;
 }
 
-/** 2つの版の差分を、名前の追加/削除/変更で表す(変更依頼の確認用) */
+/* 差分の中身の説明に使う項目名(設計書の正規化後の形に合わせる) */
+const FIELD_LABEL = {
+  description: '説明', summary: '概要', skills: 'スキル', days: '曜日', open: '開始', close: '終了', date: '日付', queues: 'キュー',
+  name: '名前', key: 'キー列', columns: '列', rows: '行', type: '型', question: '最初の質問', noMatch: '聞き取れない時', intents: 'インテント',
+  utterances: '発話例', language: '言語', role: '役割', instructions: 'ガイドライン', guardrails: 'ガードレール',
+  userExitMessage: '終了時の言葉', escalationMessage: 'オペレーターにつなぐ時の言葉', guardrailMessage: 'ガードレールの言葉',
+  guardrailThreshold: 'ガードレールの回数', guardrailCrossedMessage: 'ガードレール超過時の言葉', proficiency: '習熟度',
+  greeting: 'あいさつ', menu: 'メニュー', noInput: '無入力時', afterHoursMessage: '時間外の案内', holidayMessage: '休業日の案内',
+  label: '名前', action: '動作', target: '行き先'
+};
+const ACTION_LABEL = { queue: 'キューへ', message: '案内', disconnect: '切断' };
+const short = v => { const t = v && typeof v === 'object' ? JSON.stringify(v) : String(v ?? ''); return t ? `「${t.length > 24 ? `${t.slice(0, 24)}…` : t}」` : '(なし)'; };
+const showValue = (field, v) => {
+  if (v && typeof v === 'object' && 'action' in v) return short(`${ACTION_LABEL[v.action] || v.action}${v.target ? ` ${v.target}` : ''}`);
+  if (field === 'action') return short(ACTION_LABEL[v] || v);
+  return short(v);
+};
+/** 一覧の要素を見分ける項目(データテーブルの行はキー、メニューは番号、それ以外は名前) */
+const ID_KEY = { rows: 'key', menu: 'digit' };
+const itemId = (field, x) => (x && typeof x === 'object' ? String(x[ID_KEY[field] || 'name'] ?? JSON.stringify(x)) : String(x));
+const isList = v => Array.isArray(v) || v == null;
+
+/** 同じ名前の項目の、変わった中身を短い文で返す(例: 「スキル: +請求 −一般」「説明: 「a」→「b」」) */
+function fieldChanges(a, b, skip = ['name', 'email']) {
+  const out = [];
+  const keys = [...new Set([...Object.keys(a || {}), ...Object.keys(b || {})])].filter(k => !skip.includes(k));
+  for (const k of keys) {
+    const x = a?.[k], y = b?.[k];
+    if (JSON.stringify(x) === JSON.stringify(y)) continue;
+    const label = FIELD_LABEL[k] || k;
+    if ((Array.isArray(x) || Array.isArray(y)) && isList(x) && isList(y)) {
+      const xs = x || [], ys = y || [];
+      const idKey = ID_KEY[k] || 'name';
+      const ids = list => list.map(v => itemId(k, v));
+      // 見分ける項目が空・重複している一覧は、何番目かで比べる(取り違えて「順番を変更」と誤って示さない)
+      const byPos = [xs, ys].some(l => { const i = ids(l); return i.includes('') || new Set(i).size !== i.length; });
+      const show = v => (byPos ? `${v}件目` : k === 'days' ? DAY_LABEL[v] || v : k === 'menu' ? `${v}番` : v);
+      const entries = l => (byPos ? l.map((v, i) => [String(i + 1), v]) : l.map(v => [itemId(k, v), v]));
+      const A = new Map(entries(xs)), B = new Map(entries(ys));
+      const parts = [];
+      for (const [id, v] of B) {
+        if (!A.has(id)) parts.push(`+${show(id)}`);
+        else if (JSON.stringify(A.get(id)) !== JSON.stringify(v)) {
+          const inner = v && typeof v === 'object' && A.get(id) && typeof A.get(id) === 'object' ? fieldChanges(A.get(id), v, byPos ? [] : [idKey]) : [];
+          parts.push(`${show(id)}を変更${inner.length ? `(${inner.join('、')})` : ''}`);
+        }
+      }
+      for (const id of A.keys()) if (!B.has(id)) parts.push(`−${show(id)}`);
+      if (!parts.length) parts.push('順番を変更');
+      out.push(`${label}: ${parts.join(' ')}`);
+    } else if (x && y && typeof x === 'object' && typeof y === 'object' && !Array.isArray(x) && !Array.isArray(y) && !('action' in x || 'action' in y)) {
+      fieldChanges(x, y).forEach(t => out.push(`${label}の${t}`));
+    } else {
+      out.push(`${label}: ${showValue(k, x)}→${showValue(k, y)}`);
+    }
+  }
+  return out;
+}
+
+/** 2つの版の差分を、名前の追加/削除/変更で表す(変更依頼の確認用)。変更には中身の説明(details)をつける */
 export function diffSpecs(before, after) {
   const out = [];
   const byName = (list, key = 'name') => new Map((list || []).map(x => [typeof x === 'string' ? x : x[key], x]));
@@ -288,7 +347,7 @@ export function diffSpecs(before, after) {
     const A = byName(a, key), B = byName(b, key);
     for (const [n, v] of B) {
       if (!A.has(n)) out.push({ kind: 'add', label, name: n });
-      else if (JSON.stringify(A.get(n)) !== JSON.stringify(v)) out.push({ kind: 'change', label, name: n });
+      else if (JSON.stringify(A.get(n)) !== JSON.stringify(v)) out.push({ kind: 'change', label, name: n, details: typeof v === 'object' ? fieldChanges(A.get(n), v) : [] });
     }
     for (const n of A.keys()) if (!B.has(n)) out.push({ kind: 'remove', label, name: n });
   };
@@ -302,8 +361,9 @@ export function diffSpecs(before, after) {
   cmp('データテーブル', before?.dataTables, after.dataTables);
   cmp('ボットフロー', before?.botFlows, after.botFlows);
   cmp('AVA', before?.ava, after.ava);
-  if (JSON.stringify(before?.ivr) !== JSON.stringify(after.ivr)) out.push({ kind: 'change', label: 'IVR', name: '着信フロー' });
-  if (before?.timeZone !== after.timeZone) out.push({ kind: 'change', label: 'タイムゾーン', name: after.timeZone });
+  if (JSON.stringify(before?.ivr) !== JSON.stringify(after.ivr)) out.push({ kind: 'change', label: 'IVR', name: '着信フロー', details: fieldChanges(before?.ivr, after.ivr) });
+  if (before?.timeZone !== after.timeZone) out.push({ kind: 'change', label: 'タイムゾーン', name: after.timeZone, details: [`${short(before?.timeZone)}→${short(after.timeZone)}`] });
+  if (JSON.stringify(before?.business) !== JSON.stringify(after.business)) out.push({ kind: 'change', label: '業務', name: after.business?.name || '', details: fieldChanges(before?.business, after.business, []) });
   return out;
 }
 

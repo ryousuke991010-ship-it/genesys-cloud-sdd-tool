@@ -284,7 +284,7 @@ export async function renderProject(container, id, { setTitle }) {
           <h2 class="card-title">${draft ? `設計書の案 <span class="badge badge-warn">未確定</span>` : `設計書 v${v.version} <span class="badge badge-success">確定</span>`}</h2>
           <span class="muted small">${draft ? `${formatDateTime(draft.at)} に ${escapeHtml(PROVIDERS[draft.provider]?.label || '')} が作成` : `${formatDateTime(v.at)} に確定`}</span>
         </div>
-        ${diff ? `<div class="diff"><strong>v${v.version} からの変更:</strong> ${diff.length ? diff.map(d => `<span class="tag tag-${d.kind}">${d.kind === 'add' ? '追加' : d.kind === 'remove' ? '削除' : '変更'} ${escapeHtml(d.label)}「${escapeHtml(d.name)}」</span>`).join('') : '<span class="muted">変更なし</span>'}</div>` : ''}
+        ${diff ? `<div class="diff"><strong>v${v.version} からの変更:</strong> ${diff.length ? diff.map(d => `<span class="tag tag-${d.kind}">${d.kind === 'add' ? '追加' : d.kind === 'remove' ? '削除' : '変更'} ${escapeHtml(d.label)}「${escapeHtml(d.name)}」${d.details?.length ? `: ${escapeHtml(d.details.join(' / '))}` : ''}</span>`).join('') : '<span class="muted">変更なし</span>'}</div>` : ''}
         ${specHtml(shown)}
       </section>
       <div class="bulk-layout">
