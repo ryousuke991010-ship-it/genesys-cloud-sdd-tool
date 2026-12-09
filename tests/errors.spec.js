@@ -101,6 +101,15 @@ exports.run = async () => {
     await page.waitForFunction(() => !document.querySelector('[data-ava] [data-start]').disabled, null, { timeout: 15000 });
     assert(await page.$eval('[data-ava] [data-send]', b => b.disabled), '403の後も、会話を始め直せて、始まるまで送信はできない');
 
+    // 503 → 会話は組織の設定を変えないので、「反映を確認」ではなく始め直しを案内する(自動で再送しない)
+    const before503 = hits.length;
+    fault('POST', /\/agentic\/virtualagents\/[^/]+\/sessions$/, 503, 1);
+    await page.click('[data-ava] [data-start]');
+    await page.waitForFunction(() => /会話を始め直してください/.test(document.querySelector('#toast')?.textContent || ''), null, { timeout: 15000 });
+    assert(!(await toastText()).includes('反映されている可能性'), `会話の5xxで書き込み向けの案内を出さない: ${await toastText()}`);
+    assert(hits.slice(before503).filter(h => h.startsWith('503')).length === 1, '会話の5xxは自動で再送しない');
+    await page.waitForFunction(() => !document.querySelector('[data-ava] [data-start]').disabled, null, { timeout: 15000 });
+
     fault('POST', /\/agentic\/virtualagents\/[^/]+\/sessions$/, 401, 1);
     await page.click('[data-ava] [data-start]');
     await page.waitForFunction(() => /接続が切れました/.test(document.querySelector('#toast')?.textContent || ''), null, { timeout: 15000 });
