@@ -187,7 +187,7 @@ async function planItem(it, { knownIds, planned, userOf }) {
       const found = await findByName(P.flow, it.name, `&type=${it.type === 'flow' ? 'INBOUNDCALL' : 'BOT'}`);
       it.id = found?.id || null;
       it.status = !found ? 'create' : isManaged(found, knownIds) ? 'update' : 'exists';
-      if (it.status === 'exists') it.error = 'このアプリ以外で作られた同名のフローのため、変更しません。';
+      if (it.status === 'exists') it.note = 'このアプリ以外で作られた同名のフローのため、変更しません。'; // 失敗ではないので補足として出す
       return;
     }
     case 'ivr': {
@@ -202,8 +202,10 @@ async function planItem(it, { knownIds, planned, userOf }) {
         const other = used.find(x => x.id !== it.id && (x.dnis || []).includes(n));
         if (other) problems.push(`${n} は別のコールルーティング「${other.name}」で使用中です(取り上げません)`);
       }
-      if (it.status === 'exists') problems.push('このアプリ以外で作られた同名のコールルーティングのため、変更しません。');
-      if (problems.length) { it.status = it.status === 'exists' ? 'exists' : 'error'; it.error = problems.join(' / '); }
+      if (it.status === 'exists') {
+        // 触らないので、番号の問題も含めて補足として出す(失敗ではない)
+        it.note = ['このアプリ以外で作られた同名のコールルーティングのため、変更しません。', ...problems].join(' / ');
+      } else if (problems.length) { it.status = 'error'; it.error = problems.join(' / '); }
       return;
     }
     case 'agentSkill':
@@ -218,7 +220,7 @@ async function planItem(it, { knownIds, planned, userOf }) {
       if (!found && !planned(kind).has(target)) { it.status = 'error'; it.error = `${TYPE_LABEL[kind]}「${target}」が組織にも設計にもありません。`; return; }
       if (found) {
         const has = it.type === 'agentSkill' ? (await userSkillIds(user.id)).has(found.id) : (await userQueueIds(user.id)).has(found.id);
-        if (has) { it.status = 'exists'; it.error = '付与済み'; return; }
+        if (has) { it.status = 'exists'; it.note = '付与済み'; it.targetId = found.id; it.id = user.id; return; } // 検証で付与済みを確かめられるよう、対象を覚えておく
       }
       it.status = 'create';
       return;
@@ -227,7 +229,7 @@ async function planItem(it, { knownIds, planned, userOf }) {
       const found = await findAva(it.name);
       it.id = found?.id || null;
       it.status = !found ? 'create' : knownIds.has(found.id) ? 'update' : 'exists';
-      if (it.status === 'exists') it.error = 'このアプリ以外で作られた同名のAVAのため、版を追加しません。';
+      if (it.status === 'exists') it.note = 'このアプリ以外で作られた同名のAVAのため、版を追加しません。';
       if (found && it.status === 'update') {
         const check = await validateDefinition(found.id, it.definition);
         if (!check.ok) { it.status = 'error'; it.error = `定義の事前検証で不合格: ${[check.message, ...check.details].join(' / ')}`; }
@@ -239,7 +241,7 @@ async function planItem(it, { knownIds, planned, userOf }) {
       it.id = found?.id || null;
       if (!found) { it.status = 'create'; return; }
       it.status = 'exists';
-      if (!isManaged(found, knownIds)) { it.error = 'このアプリ以外で作られた同名のデータテーブルのため、変更しません。'; return; }
+      if (!isManaged(found, knownIds)) { it.note = 'このアプリ以外で作られた同名のデータテーブルのため、変更しません。'; return; }
       // このアプリが作った表で、前回の構築で登録しきれなかった行があれば、その行だけを追加する(既存の行は変更・削除しない)
       const keys = await tableRowKeys(found.id);
       const missing = it.rows.filter(r => !keys.has(r.key));

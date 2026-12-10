@@ -354,7 +354,7 @@ export async function renderProject(container, id, { setTitle }) {
       return { create: '<span class="badge badge-accent">作成する</span>', update: it.type === 'dataTable' ? '<span class="badge badge-accent">不足の行を追加</span>' : '<span class="badge badge-accent">新しい版を反映</span>', exists: '<span class="badge badge-muted">既存(触らない)</span>', manual: '<span class="badge badge-warn">手作業</span>', error: '<span class="badge badge-danger">実行しない</span>' }[it.status] || '';
     };
     return `<table class="table"><thead><tr><th>種類</th><th>名前</th><th>${withResult ? '結果' : '計画'}</th><th>補足</th></tr></thead><tbody>
-      ${items.map(it => `<tr><td>${escapeHtml(TYPE_LABEL[it.type])}</td><td>${escapeHtml(it.name)}</td><td>${statusBadge(it)}</td><td class="small ${it.error ? 'fail' : 'muted'}">${escapeHtml(it.error || it.note || '')}</td></tr>`).join('')}
+      ${items.map(it => `<tr><td>${escapeHtml(TYPE_LABEL[it.type])}</td><td>${escapeHtml(it.name)}</td><td>${statusBadge(it)}</td><td class="small ${it.error && it.status !== 'exists' && it.result !== 'skipped' ? 'fail' : 'muted'}">${escapeHtml(it.error || it.note || '')}</td></tr>`).join('')}
     </tbody></table>`;
   }
 
@@ -787,7 +787,7 @@ export async function renderProject(container, id, { setTitle }) {
       const payload = {
         spec: v.spec,
         lint: issues,
-        build: b ? b.items.map(i => ({ type: i.type, name: i.name, result: i.result, error: i.error })) : null,
+        build: b ? b.items.map(i => ({ type: i.type, name: i.name, result: i.result, error: i.error, note: i.note })) : null,
         verify: project.lastVerify?.results || null,
         tests: cases.map(c => ({ title: c.title, expected: c.expected, status: c.status, memo: c.memo })),
         avaTests: Object.entries(project.avaTests || {}).map(([name, t]) => ({ name, version: t.version, results: t.scenarios.map(x => ({ title: x.title, pass: x.pass, reason: x.reason })) })),
