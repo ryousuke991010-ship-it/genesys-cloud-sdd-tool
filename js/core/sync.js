@@ -90,6 +90,31 @@ function parseFile(text) {
   return p && typeof p.id === 'string' && typeof p.name === 'string' ? p : null;
 }
 
+/* ---------- 名前の違う写し(フォルダ・GitHub共通) ----------
+ * このアプリの形式だがファイル名が「<id>.json」でないもの(同期サービスが作る「prj_x (1).json」、手で複製した写し等)は
+ * 本体を上書きしないよう読み込みの対象にせず、一覧にして知らせ、利用者が別のプロジェクトとして取り込むか選ぶ。
+ * known: { [キー]: { hash, imported } } を保存先ごとの記録として meta に持つ */
+async function noticeCopiesOf(metaKey, copies, keyOf, message) {
+  const known = (await getMeta(metaKey)) || {};
+  const fresh = copies.filter(c => known[keyOf(c.name)]?.hash !== c.hash);
+  copies.forEach(c => { const k = known[keyOf(c.name)]; c.imported = k?.hash === c.hash && !!k?.imported; });
+  if (!fresh.length) return [];
+  fresh.forEach(c => { known[keyOf(c.name)] = { hash: c.hash, imported: false }; });
+  await setMeta(metaKey, known);
+  return fresh.map(c => ({ text: message(c) }));
+}
+async function importCopyText(metaKey, copies, key, name, text) {
+  const p = text == null ? null : parseFile(text);
+  if (!p || name === fileName(p.id)) throw new Error(`写し ${name} が見つかりません(移動・削除された可能性があります)。`);
+  const saved = await saveProject({ ...p, id: copyId(p.id), name: `${p.name}(写し: ${name})` });
+  const known = (await getMeta(metaKey)) || {};
+  known[key] = { hash: await contentHash(text), imported: true };
+  await setMeta(metaKey, known);
+  const c = copies.find(x => x.name === name);
+  if (c) c.imported = true;
+  return saved;
+}
+
 /* ---------- PCのフォルダ ---------- */
 let folderHandle = null; // 一度選んだ・読み込んだフォルダはメモリに持ち、毎回データベースから読み直さない
 let folderCandidate = null; // 使用中のフォルダを変える時に選んだ新しいフォルダ。切り替えを確定するまで書き出し先にしない
@@ -137,14 +162,9 @@ const folder = {
   /* 名前の違う写し(同期サービスがぶつかった時に作る「prj_x (1).json」等)。読み込みの対象にはせず、知らせて利用者が取り込むか選ぶ */
   copies: [],
   /** 写しの知らせ: まだ知らせていない写し(名前と中身の要約で区別)だけを知らせ、知らせた・取り込んだことを覚える */
-  async noticeCopies() {
-    const known = (await getMeta('folderCopies')) || {};
-    const fresh = folder.copies.filter(c => known[c.name]?.hash !== c.hash);
-    folder.copies.forEach(c => { c.imported = known[c.name]?.hash === c.hash && !!known[c.name]?.imported; });
-    if (!fresh.length) return [];
-    fresh.forEach(c => { known[c.name] = { hash: c.hash, imported: false }; });
-    await setMeta('folderCopies', known);
-    return fresh.map(c => ({ text: `フォルダに「${c.projectName}」の写し ${c.name} があります(同期サービスが同時編集の時に作った可能性があります)。設定画面の保存先から別のプロジェクトとして取り込めます` }));
+  noticeCopies() {
+    return noticeCopiesOf('folderCopies', folder.copies, name => name,
+      c => `フォルダに「${c.projectName}」の写し ${c.name} があります(同期サービスが同時編集の時に作った可能性があります)。設定画面の保存先から別のプロジェクトとして取り込めます`);
   },
   async bases() {
     if (!folder.baseCache) folder.baseCache = (await getMeta('folderBase')) || {};
@@ -228,16 +248,7 @@ const folder = {
   /** 写しを別のプロジェクトとして手元に取り込む(写しのファイルには触らない) */
   async importCopy(name) {
     const h = await folder.ready();
-    const text = await folder.readText(h, name);
-    const p = text == null ? null : parseFile(text);
-    if (!p || name === fileName(p.id)) throw new Error(`写し ${name} が見つかりません(移動・削除された可能性があります)。`);
-    const saved = await saveProject({ ...p, id: copyId(p.id), name: `${p.name}(写し: ${name})` });
-    const known = (await getMeta('folderCopies')) || {};
-    known[name] = { hash: await contentHash(text), imported: true };
-    await setMeta('folderCopies', known);
-    const c = folder.copies.find(x => x.name === name);
-    if (c) c.imported = true;
-    return saved;
+    return importCopyText('folderCopies', folder.copies, name, name, await folder.readText(h, name));
   },
   async ready() {
     const h = await folder.handle();
@@ -329,6 +340,19 @@ const github = {
   },
   seen: new Map(),
   conflicts: [],
+  /* 名前の違う写し(手で複製した「prj_x copy.json」等)。読み込まずに知らせ、利用者が取り込むか選ぶ */
+  copies: [],
+  copyKey(name) { return github.baseKey(github.cfg(), `copy:${name}`); },
+  noticeCopies() {
+    return noticeCopiesOf('githubCopies', github.copies, n => github.copyKey(n),
+      c => `リポジトリに「${c.projectName}」の写し ${c.name} があります(複製したファイルの可能性があります)。設定画面の保存先から別のプロジェクトとして取り込めます`);
+  },
+  /** 写しを別のプロジェクトとして手元に取り込む(リポジトリの写しのファイルには触らない) */
+  async importCopy(name) {
+    const g = github.cfg();
+    const text = await github.call('GET', `${github.path(g, null)}${encodeURIComponent(name)}?ref=${encodeURIComponent(g.branch)}`, { accept: 'raw' }, g);
+    return importCopyText('githubCopies', github.copies, github.copyKey(name), name, text);
+  },
   /** 直前の readAll で見た版が、前回この端末が同期した版から: 'unchanged' / 'changed' / 'unknown'(元の版の記録なし) */
   async remoteState(id) {
     const v = github.seen.get(id);
@@ -403,10 +427,12 @@ const github = {
   },
   async readAll() {
     const g = github.cfg();
+    github.copies = []; // 前の保存先・前回の読み込みの写しを残さない(フォルダが無い時も)
     const list = await github.call('GET', `${github.path(g, null).replace(/\/$/, '')}?ref=${encodeURIComponent(g.branch)}`, {}, g);
     if (!list) return [];
     if (!Array.isArray(list)) throw new Error('GitHubの保存先がフォルダではありません。「フォルダ」の設定を確認してください。');
     const out = [];
+    const copies = [];
     github.seen.clear();
     // フォルダ直下の .json だけを読む(サブフォルダ・他の形式・このアプリの形式でないJSONは無視する)
     for (const f of list.filter(x => x.type === 'file' && x.name.endsWith('.json'))) {
@@ -414,8 +440,10 @@ const github = {
         const text = await github.call('GET', `${github.path(g, null)}${encodeURIComponent(f.name)}?ref=${encodeURIComponent(g.branch)}`, { accept: 'raw' }, g);
         const p = parseFile(text);
         if (p && f.name === fileName(p.id)) { out.push(p); github.seen.set(p.id, { sha: f.sha, hash: await contentHash(text) }); }
+        else if (p) copies.push({ name: f.name, id: p.id, projectName: p.name, updatedAt: p.updatedAt || 0, hash: await contentHash(text) });
       } catch { /* このアプリのファイルでないものは無視 */ }
     }
+    github.copies = copies.sort((a, b) => a.name.localeCompare(b.name));
     return out;
   },
   /** 設定画面の「接続を確認」。書き込み権限まで確かめる */
@@ -592,9 +620,13 @@ export async function currentFolderName() {
 /** 切り替えを待っている新しいフォルダの名前(無ければ空) */
 export const candidateFolderName = () => (folderCandidate ? folderCandidate.name || '(名前のないフォルダ)' : '');
 export const checkGithub = g => github.check(g);
-/** フォルダで見つかった名前の違う写し(直前の読み込み時点)。[{ name, projectName, updatedAt, imported }] */
-export const listFolderCopies = () => (currentMode() === 'folder' ? folder.copies.map(({ name, projectName, updatedAt, imported }) => ({ name, projectName, updatedAt, imported: !!imported })) : []);
-export const importFolderCopy = name => folder.importCopy(name);
+/** 使用中の保存先(フォルダ・GitHub)で見つかった名前の違う写し(直前の読み込み時点)。[{ name, projectName, updatedAt, imported }] */
+export const listStorageCopies = () => (backend(currentMode())?.copies || []).map(({ name, projectName, updatedAt, imported }) => ({ name, projectName, updatedAt, imported: !!imported }));
+export const importStorageCopy = name => {
+  const b = backend(currentMode());
+  if (!b?.importCopy) throw new Error('この保存先には写しがありません。');
+  return b.importCopy(name);
+};
 
 /** フォルダの許可が切れた時(再読み込み後など)。ボタン押下の中で呼ぶ必要がある */
 export async function resumeFolderAccess() {

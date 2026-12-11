@@ -247,6 +247,23 @@ exports.run = async () => {
     const restored = await page.evaluate(async () => (await window.__store.getProject('prj_big')).messages[0].content.length);
     assert(restored === bigText.length, `中身も欠けずに戻る: ${restored}`);
 
+    // 7) 名前の違う写し(リポジトリ内で複製したファイル等): 自動では読まずに知らせ、選べば別のプロジェクトとして取り込む
+    files['sdd-projects/prj_c copy.json'] = appFile(blank('prj_c', '複製の業務', 5, { messages: [{ role: 'user', content: '写しの中身', at: 1 }] }));
+    const commitsBefore7 = commits.length;
+    await page.evaluate(async () => { window.__sync.acknowledgeSync(); await window.__sync.pull(); });
+    const st7 = await page.evaluate(() => window.__sync.getSyncState());
+    assert(st7.status === 'conflict' && st7.message.includes('prj_c copy.json') && st7.message.includes('設定画面'), `写しがあることを知らせる: ${JSON.stringify(st7)}`);
+    assert(!(await page.evaluate(async () => (await window.__store.listProjects()).some(p => p.id === 'prj_c'))), '写しは自動では読まない');
+    await page.evaluate(async () => { window.__sync.acknowledgeSync(); await window.__sync.pull(); });
+    assert((await page.evaluate(() => window.__sync.getSyncState().status)) !== 'conflict', '同じ写しは何度も知らせない');
+    await page.click('#settingsBtn');
+    await page.waitForSelector('#githubCopies [data-import-copy="prj_c copy.json"]');
+    await page.click('#githubCopies [data-import-copy="prj_c copy.json"]');
+    await page.waitForFunction(() => document.querySelectorAll('#githubCopies .badge-success').length >= 1);
+    const imported7 = await page.evaluate(async () => (await window.__store.listProjects()).find(p => p.name === '複製の業務(写し: prj_c copy.json)'));
+    assert(imported7?.messages?.[0]?.content === '写しの中身' && imported7.id !== 'prj_c', `写しを別のプロジェクトとして取り込む: ${JSON.stringify(imported7?.name)}`);
+    assert(files['sdd-projects/prj_c copy.json'].includes('写しの中身') && !commits.slice(commitsBefore7).some(c => c.includes('prj_c copy')), '写しのファイルには触らない');
+
     // 意図した失敗応答と、テストで操作なしに再読み込みした時のブラウザの警告(閉じる前の確認は出せない)は除く
     const unexpected = errors.filter(e => !/status of (404|403|409|502|503)/.test(e) && !/beforeunload' confirmation panel|net::ERR_FAILED/.test(e));
     assert(!unexpected.length, `コンソールエラー: ${unexpected.join(' | ')}`);
