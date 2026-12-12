@@ -4,7 +4,7 @@ import { PROVIDERS } from '../core/ai.js';
 import { REGIONS, login, isValidClientId, getAuthState } from '../core/genesysAuth.js';
 import { getMe } from '../core/gcApi.js';
 import { escapeHtml, toast, downloadJson, confirmDialog, setRunState, spinnerHtml, formatDateTime } from '../core/ui.js';
-import { MODES, storageSettings, switchMode, pickFolder, currentFolderName, checkGithub, folderSupported, getSyncState, onSyncChange, requestPersist } from '../core/sync.js';
+import { MODES, storageSettings, switchMode, pickFolder, currentFolderName, checkGithub, folderSupported, getSyncState, onSyncChange, requestPersist, listStorageCopies, importStorageCopy, candidateFolderName } from '../core/sync.js';
 import { hooks } from '../core/appState.js';
 
 export function renderSettings(container, { onChange }) {
@@ -147,6 +147,15 @@ function storageOption(id, title, desc, disabled = false, recommended = false) {
     <p class="small muted">${escapeHtml(desc)}</p></label>`;
 }
 
+/** フォルダで見つかった名前の違う写し(同期サービスがぶつかった時に作るもの)の一覧 */
+function copiesHtml(copies, mode = 'folder') {
+  if (!copies.length) return '';
+  const why = mode === 'github' ? 'リポジトリ内でファイルを複製した時などにできます' : 'OneDrive等の同期サービスが、2台で同時に保存した時に作ることがあります';
+  return `<div class="note warn" id="${mode === 'github' ? 'githubCopies' : 'folderCopies'}"><p class="small"><strong>名前の違う写しが見つかりました</strong>(${why})。自動では読み込みません。中身を確かめたい時は別のプロジェクトとして取り込めます。写しのファイルはこのアプリでは消さないので、不要なら自分で削除してください。</p>
+    <ul class="small">${copies.map(c => `<li><code>${escapeHtml(c.name)}</code> 「${escapeHtml(c.projectName)}」${c.updatedAt ? `(更新 ${escapeHtml(formatDateTime(c.updatedAt))})` : ''}
+      ${c.imported ? '<span class="badge badge-success">取り込み済み</span>' : `<button type="button" class="btn btn-small btn-ghost" data-import-copy="${escapeHtml(c.name)}">別のプロジェクトとして取り込む</button>`}</li>`).join('')}</ul></div>`;
+}
+
 /** 保存先の選択・設定・切り替え */
 function wireStorage(container, { onChange }) {
   const card = container.querySelector('#storageCard');
@@ -156,6 +165,7 @@ function wireStorage(container, { onChange }) {
   const saved = storageSettings();
   const draft = { mode: saved.mode, github: { ...saved.github } };
   let folderName = '';
+  let nextFolder = ''; // フォルダ保存中に選んだ新しいフォルダ(切り替えを押すまでは今のフォルダに保存する)
   let githubChecked = saved.mode === 'github';
 
   const showStatus = async () => {
@@ -168,20 +178,39 @@ function wireStorage(container, { onChange }) {
 
   const refresh = () => {
     card.querySelectorAll('.storage-option').forEach(o => o.classList.toggle('selected', o.querySelector('input').value === draft.mode));
-    const same = draft.mode === saved.mode && (draft.mode !== 'github' || JSON.stringify(draft.github) === JSON.stringify(saved.github));
-    applyBtn.textContent = same ? (draft.mode === 'browser' ? '使用中' : '今すぐ同期する') : 'この保存先に切り替える';
+    const same = draft.mode === saved.mode && !(draft.mode === 'folder' && nextFolder) && (draft.mode !== 'github' || JSON.stringify(draft.github) === JSON.stringify(saved.github));
+    applyBtn.textContent = same ? (draft.mode === 'browser' ? '使用中' : '今すぐ同期する') : draft.mode === 'folder' && nextFolder && saved.mode === 'folder' ? 'このフォルダに切り替える' : 'この保存先に切り替える';
     setRunState(applyBtn,
       draft.mode === 'folder' && !folderName ? '保存するフォルダを選ぶ'
         : draft.mode === 'github' && !githubChecked ? '「接続を確認」を押す'
           : same && draft.mode === 'browser' ? '別の保存先を選ぶ' : '');
   };
 
+  /** 写しの「別のプロジェクトとして取り込む」ボタン(フォルダ・GitHub共通) */
+  const wireCopies = () => cfgArea.querySelectorAll('[data-import-copy]').forEach(btn => btn.addEventListener('click', async () => {
+    btn.disabled = true;
+    try {
+      const p = await importStorageCopy(btn.dataset.importCopy);
+      toast(`「${p.name}」として取り込みました`, 'success');
+      await hooks.refreshNav();
+      await renderCfg();
+    } catch (e) {
+      toast(e.message, 'error');
+      btn.disabled = false;
+      await renderCfg(); // 別のタブで取り込み済みだった等、一覧が古い時は表示を取り直す
+    }
+  }));
+
   const renderCfg = async () => {
     if (draft.mode === 'folder') {
       folderName = await currentFolderName();
-      cfgArea.innerHTML = `<div class="row"><span>保存するフォルダ: <strong>${folderName ? escapeHtml(folderName) : '未選択'}</strong></span>
+      nextFolder = candidateFolderName();
+      cfgArea.innerHTML = `<div class="row"><span>保存するフォルダ: <strong>${nextFolder ? escapeHtml(nextFolder) : folderName ? escapeHtml(folderName) : '未選択'}</strong></span>
         <button type="button" class="btn btn-small btn-ghost" id="pickFolder">${folderName ? 'フォルダを変える' : 'フォルダを選ぶ'}</button></div>
-        <p class="small muted">プロジェクトごとに <code>prj_….json</code> が保存されます。フォルダの中の他のファイルには触りません。ブラウザを開き直した時は、上部の「保存」ボタンでアクセスを再開します。</p>`;
+        ${nextFolder ? `<p class="small" id="folderPendingNote">「このフォルダに切り替える」を押すまでは、今のフォルダ「${escapeHtml(folderName)}」に保存します。</p>` : ''}
+        <p class="small muted">プロジェクトごとに <code>prj_….json</code> が保存されます。フォルダの中の他のファイルには触りません。ブラウザを開き直した時は、上部の「保存」ボタンでアクセスを再開します。</p>
+        ${copiesHtml(saved.mode === 'folder' ? listStorageCopies() : [])}`;
+      wireCopies();
       cfgArea.querySelector('#pickFolder').addEventListener('click', async () => {
         try {
           await pickFolder();
@@ -204,7 +233,9 @@ function wireStorage(container, { onChange }) {
           <li>Repository access で<strong>保存に使うリポジトリだけ</strong>を選ぶ(非公開リポジトリをおすすめします)</li>
           <li>Permissions の <strong>Contents</strong> を「Read and write」にする</li>
         </ol><p class="small muted">トークンはこの端末のブラウザにだけ保存し、api.github.com にだけ送ります。</p></details>
-        <div class="row"><span class="small" id="ghResult"></span><span class="spacer"></span><button type="button" class="btn btn-small btn-ghost" id="ghCheck">接続を確認</button></div>`;
+        <div class="row"><span class="small" id="ghResult"></span><span class="spacer"></span><button type="button" class="btn btn-small btn-ghost" id="ghCheck">接続を確認</button></div>
+        ${copiesHtml(saved.mode === 'github' && JSON.stringify(draft.github) === JSON.stringify(saved.github) ? listStorageCopies() : [], 'github')}`;
+      wireCopies();
       cfgArea.querySelectorAll('input').forEach(i => i.addEventListener('input', () => {
         Object.assign(draft.github, { owner: v('ghOwner'), repo: v('ghRepo'), branch: v('ghBranch') || 'main', dir: v('ghDir'), token: v('ghToken') });
         githubChecked = false;
@@ -236,7 +267,7 @@ function wireStorage(container, { onChange }) {
 
   card.querySelectorAll('[name="storageMode"]').forEach(r => r.addEventListener('change', () => { draft.mode = r.value; renderCfg(); }));
   applyBtn.addEventListener('click', async () => {
-    const target = draft.mode === 'folder' ? `フォルダ「${folderName}」` : draft.mode === 'github' ? `GitHub ${draft.github.owner}/${draft.github.repo}(${draft.github.branch} / ${draft.github.dir || 'ルート'})` : 'このブラウザだけ';
+    const target = draft.mode === 'folder' ? `フォルダ「${nextFolder || folderName}」` : draft.mode === 'github' ? `GitHub ${draft.github.owner}/${draft.github.repo}(${draft.github.branch} / ${draft.github.dir || 'ルート'})` : 'このブラウザだけ';
     if (draft.mode !== 'browser') {
       const ok = await confirmDialog({
         title: `保存先: ${target}`,
