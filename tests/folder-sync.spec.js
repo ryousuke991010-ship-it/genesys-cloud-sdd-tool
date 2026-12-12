@@ -115,6 +115,16 @@ exports.run = async () => {
     await page.evaluate(() => window.__sync.pull());
     assert((await page.evaluate(() => window.__sync.getSyncState().message)).includes('prj_g (1).json'), '中身の変わった写しは改めて知らせる');
     await page.evaluate(() => window.__sync.acknowledgeSync());
+    // 6b) 取り込みと読み込み・二重の取り込みが重なっても、同じ写しを二度取り込まず、「取り込み済み」の記録を失わない
+    const race = await page.evaluate(async () => {
+      const r = await Promise.allSettled([window.__sync.pull(), window.__sync.importStorageCopy('prj_g (1).json'), window.__sync.importStorageCopy('prj_g (1).json'), window.__sync.pull()]);
+      window.__sync.acknowledgeSync();
+      await window.__sync.pull();
+      const copies = (await window.__store.listProjects()).filter(p => p.messages?.[0]?.content === '写しの版2');
+      return { imports: r.slice(1, 3).map(x => x.status === 'fulfilled' ? 'ok' : x.reason.message), copies: copies.length, imported: window.__sync.listStorageCopies().find(c => c.name === 'prj_g (1).json')?.imported, status: window.__sync.getSyncState().status };
+    });
+    assert(race.copies === 1 && race.imports.filter(x => x === 'ok').length === 1 && race.imports.some(x => x.includes('取り込み済み')), `同じ写しは一度だけ取り込む: ${JSON.stringify(race)}`);
+    assert(race.imported === true && race.status !== 'conflict', `取り込み済みの記録が残り、改めて知らせない: ${JSON.stringify(race)}`);
 
     // 7a) 同じフォルダを選び直しても、元の版の記録を保つ(自分の版を別の端末の変更として退避しない)
     const conflictsBefore = (await conflicts()).length;

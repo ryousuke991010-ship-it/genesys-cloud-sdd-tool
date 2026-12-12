@@ -197,6 +197,7 @@ function wireStorage(container, { onChange }) {
     } catch (e) {
       toast(e.message, 'error');
       btn.disabled = false;
+      await renderCfg(); // 別のタブで取り込み済みだった等、一覧が古い時は表示を取り直す
     }
   }));
 

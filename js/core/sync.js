@@ -94,7 +94,11 @@ function parseFile(text) {
  * このアプリの形式だがファイル名が「<id>.json」でないもの(同期サービスが作る「prj_x (1).json」、手で複製した写し等)は
  * 本体を上書きしないよう読み込みの対象にせず、一覧にして知らせ、利用者が別のプロジェクトとして取り込むか選ぶ。
  * known: { [キー]: { hash, imported } } を保存先ごとの記録として meta に持つ */
-async function noticeCopiesOf(metaKey, copies, keyOf, message) {
+// 写しの記録の読み書き(知らせ・取り込み)は1つずつ行う。重なると「取り込み済み」の記録が上書きされ、同じ写しを二度取り込めてしまうため
+let copiesChain = Promise.resolve();
+const serialCopies = fn => { const r = copiesChain.then(fn, fn); copiesChain = r.catch(() => {}); return r; };
+
+const noticeCopiesOf = (metaKey, copies, keyOf, message) => serialCopies(async () => {
   const known = (await getMeta(metaKey)) || {};
   const fresh = copies.filter(c => known[keyOf(c.name)]?.hash !== c.hash);
   copies.forEach(c => { const k = known[keyOf(c.name)]; c.imported = k?.hash === c.hash && !!k?.imported; });
@@ -102,18 +106,20 @@ async function noticeCopiesOf(metaKey, copies, keyOf, message) {
   fresh.forEach(c => { known[keyOf(c.name)] = { hash: c.hash, imported: false }; });
   await setMeta(metaKey, known);
   return fresh.map(c => ({ text: message(c) }));
-}
-async function importCopyText(metaKey, copies, key, name, text) {
+});
+const importCopyText = (metaKey, copies, key, name, text) => serialCopies(async () => {
   const p = text == null ? null : parseFile(text);
   if (!p || name === fileName(p.id)) throw new Error(`写し ${name} が見つかりません(移動・削除された可能性があります)。`);
-  const saved = await saveProject({ ...p, id: copyId(p.id), name: `${p.name}(写し: ${name})` });
+  const hash = await contentHash(text);
   const known = (await getMeta(metaKey)) || {};
-  known[key] = { hash: await contentHash(text), imported: true };
+  if (known[key]?.imported && known[key].hash === hash) throw new Error(`写し ${name} はすでに取り込み済みです。`);
+  const saved = await saveProject({ ...p, id: copyId(p.id), name: `${p.name}(写し: ${name})` });
+  known[key] = { hash, imported: true };
   await setMeta(metaKey, known);
   const c = copies.find(x => x.name === name);
   if (c) c.imported = true;
   return saved;
-}
+});
 
 /* ---------- PCのフォルダ ---------- */
 let folderHandle = null; // 一度選んだ・読み込んだフォルダはメモリに持ち、毎回データベースから読み直さない
