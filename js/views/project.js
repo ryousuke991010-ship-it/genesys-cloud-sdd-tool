@@ -748,7 +748,8 @@ export async function renderProject(container, id, { setTitle }) {
   function verifyHtml(vr) {
     const ok = vr.results.filter(r => r.ok === true).length;
     const ng = vr.results.filter(r => r.ok === false).length;
-    return `<p class="small">${formatDateTime(vr.at)} の検証: <span class="success">一致 ${ok}</span> / <span class="fail">不一致 ${ng}</span></p>
+    const out = vr.results.filter(r => r.ok == null && r.type !== 'manual').length;
+    return `<p class="small">${formatDateTime(vr.at)} の検証: <span class="success">一致 ${ok}</span> / <span class="fail">不一致 ${ng}</span>${out ? ` / <span class="muted">対象外 ${out}(他で作られた設定)</span>` : ''}</p>
       <table class="table"><thead><tr><th>種類</th><th>名前</th><th>結果</th></tr></thead><tbody>
       ${vr.results.map(r => `<tr><td>${escapeHtml(TYPE_LABEL[r.type])}</td><td>${escapeHtml(r.name)}</td><td class="small ${r.ok === true ? 'success' : r.ok === false ? 'fail' : 'muted'}">${r.ok === true ? '✓ ' : r.ok === false ? '✕ ' : ''}${escapeHtml(r.detail)}</td></tr>`).join('')}
       </tbody></table>`;

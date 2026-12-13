@@ -11,6 +11,7 @@ const SPEC = {
   agents: [{ email: 'sato@example.com', skills: [{ name: '一般', proficiency: 3 }], queues: [] }],
   queues: [{ name: '既存_窓口', description: '', skills: [] }],
   ivr: { greeting: 'お電話ありがとうございます', menu: [{ digit: '1', label: '窓口', action: 'queue', target: '既存_窓口' }], noInput: { action: 'disconnect' }, afterHoursMessage: '', holidayMessage: '' },
+  callRouting: { numbers: ['+81312345678'] },
   dataTables: [{ name: '既存_表', key: 'キー', columns: [{ name: '値' }], rows: [{ key: 'a', 値: '1' }] }],
   ava: [{ name: '既存AVA', role: 'あなたは会員サポートの担当アシスタントです。会員の登録変更を手伝います。', instructions: ['短く答える'], guardrails: [], escalationMessage: '担当者におつなぎします', userExitMessage: 'ありがとうございました', guardrailMessage: 'お答えできません', guardrailThreshold: 3 }],
   openQuestions: []
@@ -26,11 +27,12 @@ exports.run = async () => {
     });
     const store = await mockGenesys(page);
     // このアプリ以外で作られた同名の設定(説明文に目印がない)
-    store.flows.push({ id: 'flow-other', name: '既存_着信_営業時間内', type: 'INBOUNDCALL', description: '他の担当者が作成', publishedVersion: { id: '1' } });
+    store.flows.push({ id: 'flow-other', name: '既存_着信_営業時間内', type: 'INBOUNDCALL', description: '他の担当者が作成' }); // 未公開
     store.virtualagents.push({ id: 'ava-other', name: '既存AVA', description: '他の担当者が作成' });
     store.datatables.push({ id: 'dt-other', name: '既存_表', description: '他の担当者が作成' });
     // スキル「一般」はすでにエージェントに付与済み
     store.skills.push({ id: 'skill-general', name: '一般' });
+    store.dids.push({ id: 'did-1', phoneNumber: '+81312345678' });
     store.users.push({ id: 'u-sato', email: 'sato@example.com', name: '佐藤' });
     store.userSkills['u-sato'] = [{ id: 'skill-general', proficiency: 3 }];
 
@@ -81,6 +83,18 @@ exports.run = async () => {
     await page.waitForSelector('#verifyArea table', { timeout: 30000 });
     const vt = await page.textContent('#verifyArea');
     assert(/スキル付与sato@example\.com ← 一般\(3\)✓/.test(vt), `付与済みのスキルを検証で確かめる: ${vt}`);
+    // 他で作られて触らなかった設定は、設計書と違っても不一致(✕)に数えず、対象外として違いを参考に出す
+    const vrows = await rowsOf('#verifyArea');
+    for (const name of ['既存AVA', '既存_表']) {
+      const r = vrows.find(x => x.text.includes(name));
+      assert(r && r.text.includes('他で作られた設定のため触っていません') && !r.text.includes('✕') && !r.fail, `「${name}」は検証の対象外として出す: ${r?.text}`);
+    }
+    assert(vrows.find(x => x.text.includes('既存_表')).text.includes('設計書との違い・参考'), `違いは参考として残す: ${vt}`);
+    assert(/対象外 2/.test(vt), `合否の数に含めない: ${vt.slice(0, 80)}`);
+    // このアプリのコールルーティングが使う着信フローは、他で作られていても合否に数える(電話の流れに関わるため)
+    const flowRow = vrows.find(x => x.text.includes('既存_着信_営業時間内'));
+    assert(flowRow && flowRow.text.includes('✕') && flowRow.fail && flowRow.text.includes('他で作られた設定'), `この構築が使う他の着信フローは、設計と違えば不一致にする(未公開): ${flowRow?.text}`);
+    assert(!/不一致 0/.test(vt), `電話の流れに関わる不一致を隠さない: ${vt.slice(0, 80)}`);
 
     assert(!errors.length, `コンソールエラー: ${errors.join(' | ')}`);
   } finally {

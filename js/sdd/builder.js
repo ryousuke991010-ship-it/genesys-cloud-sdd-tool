@@ -187,7 +187,7 @@ async function planItem(it, { knownIds, planned, userOf }) {
       const found = await findByName(P.flow, it.name, `&type=${it.type === 'flow' ? 'INBOUNDCALL' : 'BOT'}`);
       it.id = found?.id || null;
       it.status = !found ? 'create' : isManaged(found, knownIds) ? 'update' : 'exists';
-      if (it.status === 'exists') it.note = 'このアプリ以外で作られた同名のフローのため、変更しません。'; // 失敗ではないので補足として出す
+      if (it.status === 'exists') { it.foreign = true; it.note = 'このアプリ以外で作られた同名のフローのため、変更しません。'; } // 失敗ではないので補足として出す
       return;
     }
     case 'ivr': {
@@ -203,6 +203,7 @@ async function planItem(it, { knownIds, planned, userOf }) {
         if (other) problems.push(`${n} は別のコールルーティング「${other.name}」で使用中です(取り上げません)`);
       }
       if (it.status === 'exists') {
+        it.foreign = true;
         // 触らないので、番号の問題も含めて補足として出す(失敗ではない)
         it.note = ['このアプリ以外で作られた同名のコールルーティングのため、変更しません。', ...problems].join(' / ');
       } else if (problems.length) { it.status = 'error'; it.error = problems.join(' / '); }
@@ -229,7 +230,7 @@ async function planItem(it, { knownIds, planned, userOf }) {
       const found = await findAva(it.name);
       it.id = found?.id || null;
       it.status = !found ? 'create' : knownIds.has(found.id) ? 'update' : 'exists';
-      if (it.status === 'exists') it.note = 'このアプリ以外で作られた同名のAVAのため、版を追加しません。';
+      if (it.status === 'exists') { it.foreign = true; it.note = 'このアプリ以外で作られた同名のAVAのため、版を追加しません。'; }
       if (found && it.status === 'update') {
         const check = await validateDefinition(found.id, it.definition);
         if (!check.ok) { it.status = 'error'; it.error = `定義の事前検証で不合格: ${[check.message, ...check.details].join(' / ')}`; }
@@ -241,7 +242,7 @@ async function planItem(it, { knownIds, planned, userOf }) {
       it.id = found?.id || null;
       if (!found) { it.status = 'create'; return; }
       it.status = 'exists';
-      if (!isManaged(found, knownIds)) { it.note = 'このアプリ以外で作られた同名のデータテーブルのため、変更しません。'; return; }
+      if (!isManaged(found, knownIds)) { it.foreign = true; it.note = 'このアプリ以外で作られた同名のデータテーブルのため、変更しません。'; return; }
       // このアプリが作った表で、前回の構築で登録しきれなかった行があれば、その行だけを追加する(既存の行は変更・削除しない)
       const keys = await tableRowKeys(found.id);
       const missing = it.rows.filter(r => !keys.has(r.key));
@@ -507,6 +508,16 @@ async function verifyItem(spec, it, items) {
 }
 
 /** 作成済み・既存の各要素を組織から取り直して、設計書どおりかを確認する */
+/** 同名の設定が他で作られていて、このアプリが触らなかった項目か(以前の構築記録は理由の文言で見分ける) */
+const isForeign = it => it.status === 'exists' && (it.foreign || /このアプリ以外で作られた/.test(`${it.note || ''}${it.error || ''}`));
+
+/**
+ * 他で作られた設定でも、この構築が頼っているもの: コールルーティング(設計の電話番号の入口)と、
+ * このアプリのコールルーティングが指す着信フロー。これらは対象外にせず合否に数える(「不一致 0」と誤って見せない)
+ */
+const usedByThisBuild = (it, items) => it.type === 'ivr'
+  || (it.type === 'flow' && items.some(x => x.type === 'ivr' && !isForeign(x) && x.status !== 'error'));
+
 export async function verifyPlan(spec, items, onProgress = () => {}) {
   const results = [];
   let n = 0;
@@ -523,6 +534,16 @@ export async function verifyPlan(spec, items, onProgress = () => {}) {
     onProgress(`検証中… (${++n}) ${it.name}`);
     try {
       const diffs = await verifyItem(spec, it, items);
+      if (isForeign(it) && usedByThisBuild(it, items)) {
+        // 触らなかったが、この構築(電話の入口)が使うもの: 設計書と違えば電話が設計どおりに流れないので、合否に数える
+        results.push({ type: it.type, name: it.name, ok: diffs.length === 0, detail: diffs.length ? `他で作られた設定のため触っていませんが、この構築が使うため設計書と比べています: ${diffs.join(' / ')}` : '設計どおり(他で作られた設定)' });
+        continue;
+      }
+      if (isForeign(it)) {
+        // 他で作られて触らなかった設定は、設計書どおりでなくて当然なので合否に数えない(違いは参考として出す)
+        results.push({ type: it.type, name: it.name, ok: null, detail: diffs.length ? `他で作られた設定のため触っていません(設計書との違い・参考: ${diffs.join(' / ')})` : '他で作られた設定のため触っていません(設計書の内容と一致)' });
+        continue;
+      }
       results.push({ type: it.type, name: it.name, ok: diffs.length === 0, detail: diffs.length ? diffs.join(' / ') : '設計どおり' });
     } catch (e) {
       results.push({ type: it.type, name: it.name, ok: false, detail: `取得できませんでした: ${e.message}` });
