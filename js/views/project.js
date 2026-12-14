@@ -12,6 +12,7 @@ import { AvaSession, publishVersion } from '../sdd/ava.js';
 import { callFlowYaml, callFlowKinds, botFlowYaml, callFlowName } from '../sdd/flowYaml.js';
 import { PHASES } from './phases.js';
 import { storageSettings } from '../core/sync.js';
+import { specFromOrg } from '../sdd/orgImport.js';
 
 export async function renderProject(container, id, { setTitle }) {
   let project = await getProject(id);
@@ -270,9 +271,32 @@ export async function renderProject(container, id, { setTitle }) {
     const v = latest();
     const shown = draft?.spec || v?.spec;
     if (!shown) {
+      const gc = getAuthState();
       body.innerHTML = `<section class="card empty"><div class="empty-icon">📐</div><p><strong>まだ設計書がありません。</strong><br>ヒアリングで業務について話してから「設計書を作成」を押してください。</p>
-        <button type="button" class="btn btn-primary" id="backHearing">ヒアリングへ</button></section>`;
+        <button type="button" class="btn btn-primary" id="backHearing">ヒアリングへ</button>
+        <p class="small muted">すでに運用中の組織なら、組織のスキル・後処理コード・キューを読み込んで設計書の案にすることもできます(読むだけで、組織は変更しません)。</p>
+        <button type="button" class="btn btn-ghost" id="fromOrgBtn">組織の設定を読み込んで案にする</button></section>`;
       body.querySelector('#backHearing').addEventListener('click', () => go('hearing'));
+      const fromOrgBtn = body.querySelector('#fromOrgBtn');
+      setRunState(fromOrgBtn, gc.connected ? '' : 'Genesys Cloudに接続する');
+      fromOrgBtn.addEventListener('click', async () => {
+        fromOrgBtn.disabled = true;
+        try {
+          const spec = await specFromOrg(project.name, msg => { if (alive && fromOrgBtn.isConnected) fromOrgBtn.innerHTML = spinnerHtml(msg); });
+          if (!alive) return;
+          // 読み込みの間に、ヒアリングから設計書の案・版が作られていたら上書きしない
+          if (project.draftSpec || latest()) { toast('読み込みの間に設計書の案ができたため、組織から読み込んだ内容は使いませんでした。', 'error'); return; }
+          project.draftSpec = { spec, at: Date.now(), provider: 'org' };
+          await save();
+          if (project.phase === 'design' && body.isConnected) renderDesign(body);
+          toast(`組織から読み込みました(スキル${spec.skills.length}件・後処理コード${spec.wrapupCodes.length}件・キュー${spec.queues.length}件)。案を確かめて確定してください`, 'success');
+        } catch (e) {
+          if (!alive) return;
+          toast(e.message, 'error');
+          fromOrgBtn.textContent = '組織の設定を読み込んで案にする';
+          fromOrgBtn.disabled = false;
+        }
+      });
       return;
     }
     const issues = lintSpec(shown);
@@ -282,7 +306,7 @@ export async function renderProject(container, id, { setTitle }) {
       <section class="card">
         <div class="card-head">
           <h2 class="card-title">${draft ? `設計書の案 <span class="badge badge-warn">未確定</span>` : `設計書 v${v.version} <span class="badge badge-success">確定</span>`}</h2>
-          <span class="muted small">${draft ? `${formatDateTime(draft.at)} に ${escapeHtml(PROVIDERS[draft.provider]?.label || '')} が作成` : `${formatDateTime(v.at)} に確定`}</span>
+          <span class="muted small">${draft ? `${formatDateTime(draft.at)} に ${escapeHtml({ org: '組織からの読み込み', manual: '手直し' }[draft.provider] || PROVIDERS[draft.provider]?.label || '')} で作成` : `${formatDateTime(v.at)} に確定`}</span>
         </div>
         ${diff ? `<div class="diff"><strong>v${v.version} からの変更:</strong> ${diff.length ? diff.map(d => `<span class="tag tag-${d.kind}">${d.kind === 'add' ? '追加' : d.kind === 'remove' ? '削除' : '変更'} ${escapeHtml(d.label)}「${escapeHtml(d.name)}」${d.details?.length ? `: ${escapeHtml(d.details.join(' / '))}` : ''}</span>`).join('') : '<span class="muted">変更なし</span>'}</div>` : ''}
         ${specHtml(shown)}
