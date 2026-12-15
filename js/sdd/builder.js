@@ -139,7 +139,7 @@ export async function buildPlan(spec, onProgress = () => {}, knownIds = new Set(
   const push = it => items.push({ status: 'pending', ...it });
   spec.skills.forEach(n => push({ type: 'skill', name: n, payload: { name: n } }));
   spec.wrapupCodes.forEach(n => push({ type: 'wrapup', name: n, payload: { name: n } }));
-  spec.queues.forEach(q => push({ type: 'queue', name: q.name, payload: { name: q.name, description: q.description || undefined } }));
+  spec.queues.forEach(q => push({ type: 'queue', name: q.name, payload: queuePayload(q), detailed: Boolean(q.serviceLevel || q.acw) }));
   spec.hours.forEach(h => {
     const name = scheduleName(spec, h.name);
     push({ type: 'schedule', name, role: 'open', payload: schedulePayload('hours', h, name) });
@@ -258,6 +258,12 @@ async function planItem(it, { knownIds, planned, userOf }) {
       it.status = found ? 'exists' : 'create';
       it.id = found?.id || null;
       if (found && knownIds.has(found.id)) it.note = '前回までの構築で作成済み';
+      // 既存のキューは変更しない(作成時だけ応答目標・後処理を設定する)
+      if (found && it.type === 'queue' && it.detailed) {
+        it.note = [it.note, '既存のキューのため、応答目標・後処理の設定は変更しません'].filter(Boolean).join(' / ');
+        // 他で作られたキューは検証の対象外にする(設定の違いは参考として出す)。このアプリが作ったキューは違えば不一致にする
+        if (!knownIds.has(found.id)) it.foreign = true;
+      }
     }
   }
 }
@@ -265,6 +271,17 @@ async function planItem(it, { knownIds, planned, userOf }) {
 /** データテーブルに登録済みの行のキー(全ページ) */
 async function tableRowKeys(tableId) {
   return new Set((await listAll(`${P.dataTable}/${encodeURIComponent(tableId)}/rows?showbrief=true`, { maxPages: 100, strict: true })).map(r => String(r.key)));
+}
+
+/**
+ * キュー作成の本文(公開API仕様 CreateQueueRequest)。応答目標は mediaSettings.call.serviceLevel
+ * { percentage: 0〜1, durationMs }、後処理は acwSettings { wrapupPrompt, timeoutMs }
+ */
+function queuePayload(q) {
+  const p = { name: q.name, description: q.description || undefined };
+  if (q.serviceLevel) p.mediaSettings = { call: { serviceLevel: { percentage: q.serviceLevel.percent / 100, durationMs: q.serviceLevel.seconds * 1000 } } };
+  if (q.acw) p.acwSettings = { wrapupPrompt: q.acw.mode, ...(q.acw.timeoutSeconds != null && q.acw.mode !== 'MANDATORY' && q.acw.mode !== 'OPTIONAL' ? { timeoutMs: q.acw.timeoutSeconds * 1000 } : {}) };
+  return p;
 }
 
 /* ---------- 実行 ---------- */
@@ -496,6 +513,11 @@ async function verifyItem(spec, it, items) {
       const actual = await get(`${P[it.type]}/${encodeURIComponent(it.id)}`);
       if (actual?.name !== it.name) diffs.push(`名前「${actual?.name}」`);
       if (it.type === 'schedule') diffs.push(...compareSchedule(actual, it.payload));
+      if (it.type === 'queue') {
+        const q = compareQueue(actual, it.payload);
+        // 既存のキューは変更しないので、違いがあれば管理画面での設定を案内する
+        diffs.push(...(it.status === 'exists' && q.length ? [...q, '既存のキューは変更しないため、Genesys Cloudの管理画面で設定してください'] : q));
+      }
       if (it.type === 'scheduleGroup') {
         const ids = role => new Set(items.filter(x => x.type === 'schedule' && x.role === role && x.id).map(x => x.id));
         if (!sameIds(actual.openSchedules, ids('open'))) diffs.push('営業時間スケジュールの組み合わせが設計と違います');
@@ -505,6 +527,25 @@ async function verifyItem(spec, it, items) {
       return diffs;
     }
   }
+}
+
+/** 作成したキューの応答目標・後処理が設計どおりか(既存のキューは変更していないので比べない) */
+function compareQueue(actual, payload) {
+  const diffs = [];
+  const want = payload.mediaSettings?.call?.serviceLevel;
+  if (want) {
+    const got = actual?.mediaSettings?.call?.serviceLevel;
+    if (!got || Math.abs((got.percentage ?? -1) - want.percentage) > 1e-9 || got.durationMs !== want.durationMs) {
+      diffs.push(`応答目標が ${got ? `${Math.round((got.percentage || 0) * 100)}% / ${(got.durationMs || 0) / 1000}秒` : '未設定'} です(設計 ${Math.round(want.percentage * 100)}% / ${want.durationMs / 1000}秒)`);
+    }
+  }
+  const acw = payload.acwSettings;
+  if (acw) {
+    const got = actual?.acwSettings;
+    if (got?.wrapupPrompt !== acw.wrapupPrompt) diffs.push(`後処理の方式が ${got?.wrapupPrompt || '未設定'} です(設計 ${acw.wrapupPrompt})`);
+    if (acw.timeoutMs != null && got?.timeoutMs !== acw.timeoutMs) diffs.push(`後処理の制限時間が ${got?.timeoutMs != null ? got.timeoutMs / 1000 : '未設定'}秒です(設計 ${acw.timeoutMs / 1000}秒)`);
+  }
+  return diffs;
 }
 
 /** 作成済み・既存の各要素を組織から取り直して、設計書どおりかを確認する */

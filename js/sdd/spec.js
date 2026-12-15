@@ -15,7 +15,9 @@ export const SPEC_SCHEMA_TEXT = `{
   "holidays": [ { "name": "年末休業", "date": "2026-12-31" } ],
   "skills": ["ACDスキル名"],
   "wrapupCodes": ["後処理コード名"],
-  "queues": [ { "name": "キュー名", "description": "役割", "skills": ["このキューで必要なスキル名"] } ],
+  "queues": [ { "name": "キュー名", "description": "役割", "skills": ["このキューで必要なスキル名"],
+                "serviceLevel": { "percent": 80, "seconds": 20 },
+                "acw": { "mode": "OPTIONAL|MANDATORY|MANDATORY_TIMEOUT|MANDATORY_FORCED_TIMEOUT|AGENT_REQUESTED", "timeoutSeconds": 60 } } ],
   "ivr": {
     "greeting": "冒頭アナウンス",
     "menu": [ { "digit": "1", "label": "メニュー名", "action": "queue|message|disconnect", "target": "キュー名 または 読み上げ文" } ],
@@ -57,6 +59,23 @@ const str = v => (typeof v === 'string' ? v.trim() : v == null ? '' : String(v).
 const strList = v => [...new Set((Array.isArray(v) ? v : []).map(str).filter(Boolean))];
 const arr = v => (Array.isArray(v) ? v : []);
 const COLUMN_TYPES = ['string', 'integer', 'number', 'boolean'];
+/* キューの後処理(ACW)の方式。公開API仕様 AcwSettings.wrapupPrompt の値。timeoutMs を使えるのは TIMEOUT_ACW_MODES だけ */
+export const ACW_MODES = ['OPTIONAL', 'MANDATORY', 'MANDATORY_TIMEOUT', 'MANDATORY_FORCED_TIMEOUT', 'AGENT_REQUESTED'];
+export const ACW_LABEL = { OPTIONAL: '任意', MANDATORY: '必須', MANDATORY_TIMEOUT: '必須(時間で終了)', MANDATORY_FORCED_TIMEOUT: '必須(時間で強制終了)', AGENT_REQUESTED: 'エージェントが要求した時' };
+const TIMEOUT_ACW_MODES = ['MANDATORY_TIMEOUT', 'MANDATORY_FORCED_TIMEOUT', 'AGENT_REQUESTED'];
+const num = v => (v === '' || v == null || !Number.isFinite(Number(v)) ? null : Number(v));
+/** 応答目標(何%を何秒以内に応答)。どちらかが無ければ設定しない */
+function normServiceLevel(v) {
+  if (!v || typeof v !== 'object') return null;
+  const percent = num(v.percent), seconds = num(v.seconds);
+  return percent == null || seconds == null ? null : { percent, seconds };
+}
+/** 後処理の方式と制限時間(秒) */
+function normAcw(v) {
+  if (!v || typeof v !== 'object') return null;
+  const mode = str(v.mode).toUpperCase();
+  return ACW_MODES.includes(mode) ? { mode, timeoutSeconds: num(v.timeoutSeconds) } : null;
+}
 export const AVA_LIMITS = { role: 5000, instructions: 50, instruction: 1000, guardrail: 4000 };
 const TIME_RE = /^([01]\d|2[0-3]):[0-5]\d$/;
 const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
@@ -116,7 +135,8 @@ export function normalizeSpec(raw) {
     skills: strList(s.skills),
     wrapupCodes: strList(s.wrapupCodes),
     queues: (Array.isArray(s.queues) ? s.queues : []).map(q => ({
-      name: str(q?.name), description: str(q?.description), skills: strList(q?.skills)
+      name: str(q?.name), description: str(q?.description), skills: strList(q?.skills),
+      serviceLevel: normServiceLevel(q?.serviceLevel), acw: normAcw(q?.acw)
     })).filter(q => q.name),
     ivr: {
       greeting: str(ivr.greeting),
@@ -184,6 +204,15 @@ export function lintSpec(spec) {
   dupe(spec.hours.map(h => h.name).filter(Boolean), '営業時間');
   dupe(spec.holidays.map(h => h.name).filter(Boolean), '休業日');
   dupe(spec.queues.map(q => q.name), 'キュー');
+  spec.queues.forEach(q => {
+    const sl = q.serviceLevel;
+    if (sl && !(sl.percent >= 1 && sl.percent <= 100)) add('error', `キュー「${q.name}」の応答目標の割合は1〜100(%)で指定してください。`);
+    if (sl && !(Number.isInteger(sl.seconds) && sl.seconds >= 1)) add('error', `キュー「${q.name}」の応答目標の秒数は1以上の整数で指定してください。`);
+    const acw = q.acw;
+    if (acw && TIMEOUT_ACW_MODES.includes(acw.mode) && acw.mode !== 'AGENT_REQUESTED' && acw.timeoutSeconds == null) add('error', `キュー「${q.name}」の後処理「${ACW_LABEL[acw.mode]}」には制限時間(秒)が必要です。`);
+    if (acw && acw.timeoutSeconds != null && !(Number.isInteger(acw.timeoutSeconds) && acw.timeoutSeconds >= 1 && acw.timeoutSeconds <= 3600)) add('error', `キュー「${q.name}」の後処理の制限時間は1〜3600秒の整数で指定してください。`);
+    if (acw && acw.timeoutSeconds != null && !TIMEOUT_ACW_MODES.includes(acw.mode)) add('warn', `キュー「${q.name}」の後処理「${ACW_LABEL[acw.mode]}」では制限時間は使われません。`);
+  });
 
   spec.queues.forEach(q => q.skills.forEach(s => {
     if (!skillNames.has(s)) add('warn', `キュー「${q.name}」が使うスキル「${s}」がスキル一覧にありません。`);
@@ -284,7 +313,7 @@ export function lintSpec(spec) {
 const FIELD_LABEL = {
   description: '説明', summary: '概要', skills: 'スキル', days: '曜日', open: '開始', close: '終了', date: '日付', queues: 'キュー',
   name: '名前', key: 'キー列', columns: '列', rows: '行', type: '型', question: '最初の質問', noMatch: '聞き取れない時', intents: 'インテント',
-  utterances: '発話例', language: '言語', role: '役割', instructions: 'ガイドライン', guardrails: 'ガードレール',
+  utterances: '発話例', serviceLevel: '応答目標', percent: '割合(%)', seconds: '秒', acw: '後処理', mode: '方式', timeoutSeconds: '制限時間(秒)', language: '言語', role: '役割', instructions: 'ガイドライン', guardrails: 'ガードレール',
   userExitMessage: '終了時の言葉', escalationMessage: 'オペレーターにつなぐ時の言葉', guardrailMessage: 'ガードレールの言葉',
   guardrailThreshold: 'ガードレールの回数', guardrailCrossedMessage: 'ガードレール超過時の言葉', proficiency: '習熟度',
   greeting: 'あいさつ', menu: 'メニュー', noInput: '無入力時', afterHoursMessage: '時間外の案内', holidayMessage: '休業日の案内',

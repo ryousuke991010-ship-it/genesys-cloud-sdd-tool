@@ -4,7 +4,7 @@ import { chat, extractJson, configuredProviders, PROVIDERS, modelFor } from '../
 import { getAuthState, onAuthChange } from '../core/genesysAuth.js';
 import { escapeHtml, spinnerHtml, formatDateTime, toast, confirmDialog, setRunState, renderRichText, newId, downloadJson } from '../core/ui.js';
 import { setBusy, navigate, hooks } from '../core/appState.js';
-import { normalizeSpec, hasSpecContent, lintSpec, diffSpecs, simulateCall, DAY_LABEL } from '../sdd/spec.js';
+import { normalizeSpec, hasSpecContent, lintSpec, diffSpecs, simulateCall, DAY_LABEL, ACW_LABEL } from '../sdd/spec.js';
 import { hearingSystem, specSystem, testCaseSystem, evaluateSystem, avaScenarioSystem, avaUserSimSystem, avaJudgeSystem } from '../sdd/prompts.js';
 import { buildPlan, executePlan, verifyPlan, TYPE_LABEL } from '../sdd/builder.js';
 import { loadAvaGuide, needsAvaKnowledge, SKILLS } from '../sdd/skills.js';
@@ -211,7 +211,7 @@ export async function renderProject(container, id, { setTitle }) {
         <div class="spec-block"><h4>業務</h4><p><strong>${escapeHtml(spec.business.name)}</strong></p><p class="muted">${escapeHtml(spec.business.summary)}</p><p class="small muted">タイムゾーン: ${escapeHtml(spec.timeZone)}</p></div>
         <div class="spec-block"><h4>営業時間</h4>${spec.hours.length ? `<ul class="plain">${spec.hours.map(h => `<li><strong>${escapeHtml(h.name)}</strong> ${h.days.map(d => DAY_LABEL[d]).join('')} ${escapeHtml(h.open)}〜${escapeHtml(h.close)}</li>`).join('')}</ul>` : '<span class="muted">未設定</span>'}</div>
         <div class="spec-block"><h4>休業日</h4>${spec.holidays.length ? `<ul class="plain">${spec.holidays.map(h => `<li>${escapeHtml(h.date)} ${escapeHtml(h.name)}</li>`).join('')}</ul>` : '<span class="muted">未設定</span>'}</div>
-        <div class="spec-block"><h4>キュー</h4>${spec.queues.length ? `<ul class="plain">${spec.queues.map(q => `<li><strong>${escapeHtml(q.name)}</strong> <span class="muted">${escapeHtml(q.description)}</span>${q.skills.length ? `<div>${list(q.skills)}</div>` : ''}</li>`).join('')}</ul>` : '<span class="muted">未設定</span>'}</div>
+        <div class="spec-block"><h4>キュー</h4>${spec.queues.length ? `<ul class="plain">${spec.queues.map(q => `<li><strong>${escapeHtml(q.name)}</strong> <span class="muted">${escapeHtml(q.description)}</span>${q.skills.length ? `<div>${list(q.skills)}</div>` : ''}${q.serviceLevel || q.acw ? `<div class="small muted">${[q.serviceLevel ? `応答目標 ${escapeHtml(String(q.serviceLevel.percent))}%を${escapeHtml(String(q.serviceLevel.seconds))}秒以内` : '', q.acw ? `後処理 ${escapeHtml(ACW_LABEL[q.acw.mode] || q.acw.mode)}${q.acw.timeoutSeconds != null ? `(${escapeHtml(String(q.acw.timeoutSeconds))}秒)` : ''}` : ''].filter(Boolean).join(' / ')}</div>` : ''}</li>`).join('')}</ul>` : '<span class="muted">未設定</span>'}</div>
         <div class="spec-block"><h4>ACDスキル</h4>${list(spec.skills)}</div>
         <div class="spec-block"><h4>後処理コード</h4>${list(spec.wrapupCodes)}</div>
         <div class="spec-block spec-wide"><h4>着信フロー(IVR)</h4>
@@ -301,7 +301,7 @@ export async function renderProject(container, id, { setTitle }) {
     }
     const issues = lintSpec(shown);
     const errors = issues.filter(i => i.level === 'error').length;
-    const diff = draft && v ? diffSpecs(v.spec, draft.spec) : null;
+    const diff = draft && v ? diffSpecs(normalizeSpec(v.spec), draft.spec) : null; // 以前の版は今の形にそろえて比べる(項目の追加で変更と誤表示しない)
     body.innerHTML = `
       <section class="card">
         <div class="card-head">
