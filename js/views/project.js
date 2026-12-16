@@ -460,9 +460,10 @@ export async function renderProject(container, id, { setTitle }) {
         if (!alive) return;
         plan = items;
         const c = items.filter(i => i.status === 'create').length;
-        const u = items.filter(i => i.status === 'update').length;
+        const u = items.filter(i => i.status === 'update' && i.type !== 'queue').length;
+        const uq = items.filter(i => i.status === 'update' && i.type === 'queue').length;
         const errs = items.filter(i => i.status === 'error').length;
-        planArea.innerHTML = `<p><strong>${c}件</strong>を新しく作成${u ? `、<strong>${u}件</strong>を更新` : ''}します。${errs ? `<span class="fail">${errs}件は前提が足りないため実行しません(補足を確認)。</span>` : ''}</p>${planTable(items, false)}`;
+        planArea.innerHTML = `<p><strong>${c}件</strong>を新しく作成${u ? `、<strong>${u}件</strong>に新しい版を反映` : ''}${uq ? `、<strong>${uq}件</strong>のキューの設定を更新` : ''}します。${errs ? `<span class="fail">${errs}件は前提が足りないため実行しません(補足を確認)。</span>` : ''}</p>${planTable(items, false)}`;
       } catch (e) {
         planArea.innerHTML = `<p class="fail">${escapeHtml(e.message)}</p>`;
       } finally {
