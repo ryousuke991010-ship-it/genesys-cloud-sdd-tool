@@ -373,9 +373,9 @@ export async function renderProject(container, id, { setTitle }) {
   function planTable(items, withResult) {
     const statusBadge = it => {
       if (withResult) {
-        return { created: '<span class="badge badge-success">作成した</span>', updated: it.type === 'dataTable' ? '<span class="badge badge-success">不足の行を追加</span>' : '<span class="badge badge-success">新しい版を反映</span>', skipped: '<span class="badge badge-muted">既存のため触らず</span>', manual: '<span class="badge badge-warn">手作業</span>', error: '<span class="badge badge-danger">失敗</span>' }[it.result] || '';
+        return { created: '<span class="badge badge-success">作成した</span>', updated: it.type === 'dataTable' ? '<span class="badge badge-success">不足の行を追加</span>' : it.type === 'queue' ? '<span class="badge badge-success">設定を更新</span>' : '<span class="badge badge-success">新しい版を反映</span>', skipped: '<span class="badge badge-muted">既存のため触らず</span>', manual: '<span class="badge badge-warn">手作業</span>', error: '<span class="badge badge-danger">失敗</span>' }[it.result] || '';
       }
-      return { create: '<span class="badge badge-accent">作成する</span>', update: it.type === 'dataTable' ? '<span class="badge badge-accent">不足の行を追加</span>' : '<span class="badge badge-accent">新しい版を反映</span>', exists: '<span class="badge badge-muted">既存(触らない)</span>', manual: '<span class="badge badge-warn">手作業</span>', error: '<span class="badge badge-danger">実行しない</span>' }[it.status] || '';
+      return { create: '<span class="badge badge-accent">作成する</span>', update: it.type === 'dataTable' ? '<span class="badge badge-accent">不足の行を追加</span>' : it.type === 'queue' ? '<span class="badge badge-accent">設定を更新</span>' : '<span class="badge badge-accent">新しい版を反映</span>', exists: '<span class="badge badge-muted">既存(触らない)</span>', manual: '<span class="badge badge-warn">手作業</span>', error: '<span class="badge badge-danger">実行しない</span>' }[it.status] || '';
     };
     return `<table class="table"><thead><tr><th>種類</th><th>名前</th><th>${withResult ? '結果' : '計画'}</th><th>補足</th></tr></thead><tbody>
       ${items.map(it => `<tr><td>${escapeHtml(TYPE_LABEL[it.type])}</td><td>${escapeHtml(it.name)}</td><td>${statusBadge(it)}</td><td class="small ${it.error && it.status !== 'exists' && it.result !== 'skipped' ? 'fail' : 'muted'}">${escapeHtml(it.error || it.note || '')}</td></tr>`).join('')}
@@ -462,7 +462,7 @@ export async function renderProject(container, id, { setTitle }) {
         const c = items.filter(i => i.status === 'create').length;
         const u = items.filter(i => i.status === 'update').length;
         const errs = items.filter(i => i.status === 'error').length;
-        planArea.innerHTML = `<p><strong>${c}件</strong>を新しく作成${u ? `、<strong>${u}件</strong>に新しい版を反映` : ''}します。${errs ? `<span class="fail">${errs}件は前提が足りないため実行しません(補足を確認)。</span>` : ''}</p>${planTable(items, false)}`;
+        planArea.innerHTML = `<p><strong>${c}件</strong>を新しく作成${u ? `、<strong>${u}件</strong>を更新` : ''}します。${errs ? `<span class="fail">${errs}件は前提が足りないため実行しません(補足を確認)。</span>` : ''}</p>${planTable(items, false)}`;
       } catch (e) {
         planArea.innerHTML = `<p class="fail">${escapeHtml(e.message)}</p>`;
       } finally {
@@ -476,12 +476,14 @@ export async function renderProject(container, id, { setTitle }) {
       const items = plan.map(i => ({ ...i }));
       const spec = v.spec;
       const targets = items.filter(i => i.status === 'create' || i.status === 'update');
-      const updates = targets.filter(t => t.status === 'update' && t.type !== 'dataTable');
+      const updates = targets.filter(t => t.status === 'update' && t.type !== 'dataTable' && t.type !== 'queue');
+      const queueUpdates = targets.filter(t => t.status === 'update' && t.type === 'queue');
       const ok = await confirmDialog({
         title: `Genesys Cloudに${targets.length}件を構築します`,
         bodyHtml: `<p>接続先: <strong>${escapeHtml(gc.region)}</strong> / 設計書 v${v.version}</p>
-          <ul class="confirm-list">${targets.map(t => `<li>${t.status === 'update' ? (t.type === 'dataTable' ? '<strong>[行を追加]</strong> ' : '<strong>[新しい版]</strong> ') : ''}${escapeHtml(TYPE_LABEL[t.type])}「${escapeHtml(t.name)}」</li>`).join('')}</ul>
+          <ul class="confirm-list">${targets.map(t => `<li>${t.status === 'update' ? (t.type === 'dataTable' ? '<strong>[行を追加]</strong> ' : t.type === 'queue' ? '<strong>[設定を更新]</strong> ' : '<strong>[新しい版]</strong> ') : ''}${escapeHtml(TYPE_LABEL[t.type])}「${escapeHtml(t.name)}」</li>`).join('')}</ul>
           ${updates.length ? `<p class="note warn">「新しい版」の${updates.length}件は、このアプリが前に作ったものを設計書どおりに更新します(フロー・AVAは過去の版が残り、Genesys Cloudの画面で戻せます)。電話番号の割り当てを変えると、すぐに着信の流れが変わります。</p>` : ''}
+          ${queueUpdates.length ? `<p class="note warn">「設定を更新」の${queueUpdates.length}件は、このアプリが作ったキューの応答目標・後処理だけを設計書どおりに変えます(他の設定は変えません。元に戻す版はありません)。</p>` : ''}
           <p class="muted small">他で作られた設定は変更しません。作成したものはこのアプリからは削除できません(Genesys Cloudの管理画面で削除します)。</p>`,
         okLabel: `${targets.length}件を構築する`,
         requireText: targets.length >= 20 ? String(targets.length) : ''

@@ -258,8 +258,12 @@ async function planItem(it, { knownIds, planned, userOf }) {
       it.status = found ? 'exists' : 'create';
       it.id = found?.id || null;
       if (found && knownIds.has(found.id)) it.note = '前回までの構築で作成済み';
-      // 既存のキューは変更しない(作成時だけ応答目標・後処理を設定する)
-      if (found && it.type === 'queue' && it.detailed) {
+      // 他で作られたキューは変更しない。このアプリが作ったキューは応答目標・後処理だけを更新しうる
+      if (found && it.type === 'queue' && it.detailed && isManaged(found, knownIds)) {
+        // このアプリが作ったキュー: 設計の応答目標・後処理と違えば、その2つだけを更新する(版の積み増しと同じく、このアプリが作ったものに限る)
+        const diffs = compareQueue(await gcGet(`${P.queue}/${encodeURIComponent(found.id)}`), it.payload);
+        if (diffs.length) { it.status = 'update'; it.note = `応答目標・後処理を設計に合わせて更新します(${diffs.join(' / ')})`; }
+      } else if (found && it.type === 'queue' && it.detailed) {
         it.note = [it.note, '既存のキューのため、応答目標・後処理の設定は変更しません'].filter(Boolean).join(' / ');
         // 他で作られたキューは検証の対象外にする(設定の違いは参考として出す)。このアプリが作ったキューは違えば不一致にする
         if (!knownIds.has(found.id)) it.foreign = true;
@@ -352,6 +356,23 @@ async function executeItem(spec, it, items, onProgress) {
     case 'botFlow':
       it.id = await importFlowYaml(it, onProgress);
       return;
+    case 'queue': {
+      if (it.status !== 'update') {
+        const created = await gcWrite('POST', P.queue, it.payload);
+        it.id = created?.id;
+        return;
+      }
+      // PUT は全体を置き換えるため、今の内容を取り直し、応答目標・後処理だけを設計の値に差し替える(他の項目は変えない)
+      const cur = await gcGet(`${P.queue}/${encodeURIComponent(it.id)}`);
+      if (!cur?.id) throw new Error('更新するキューを取得できませんでした。');
+      const body = { ...cur };
+      if (it.payload.mediaSettings?.call?.serviceLevel) {
+        body.mediaSettings = { ...(cur.mediaSettings || {}), call: { ...(cur.mediaSettings?.call || {}), serviceLevel: it.payload.mediaSettings.call.serviceLevel } };
+      }
+      if (it.payload.acwSettings) body.acwSettings = it.payload.acwSettings;
+      await gcWrite('PUT', `${P.queue}/${encodeURIComponent(it.id)}`, body);
+      return;
+    }
     case 'ivr': {
       const flowId = kind => idOf('flow', x => x.kind === kind);
       const sg = idOf('scheduleGroup');
@@ -529,7 +550,7 @@ async function verifyItem(spec, it, items) {
   }
 }
 
-/** 作成したキューの応答目標・後処理が設計どおりか(既存のキューは変更していないので比べない) */
+/** キューの応答目標・後処理が設計どおりか(設計に書いた項目だけを比べる) */
 function compareQueue(actual, payload) {
   const diffs = [];
   const want = payload.mediaSettings?.call?.serviceLevel;

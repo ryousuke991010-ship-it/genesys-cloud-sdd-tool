@@ -90,6 +90,29 @@ exports.run = async () => {
     await page.waitForFunction(() => /後処理の方式が OPTIONAL です/.test(document.querySelector('#verifyArea')?.textContent || ''), null, { timeout: 30000 });
     assert(/キュー詳細_新規✕/.test(await page.textContent('#verifyArea')), '組織で変えられていたら不一致にする');
 
+    // 4) 構築し直し: このアプリが作ったキューは、応答目標・後処理だけを設計に合わせて更新する(他の項目・他で作られたキューは変えない)
+    created.skillEvaluationMethod = 'BEST';
+    created.mediaSettings.call.alertingTimeoutSeconds = 15;
+    await page.click('.step[data-phase="build"]');
+    await page.click('#planBtn');
+    await page.waitForFunction(() => /設定を更新/.test(document.querySelector('#planArea')?.textContent || ''), null, { timeout: 30000 });
+    const plan2 = await page.textContent('#planArea');
+    assert(/キュー詳細_新規設定を更新応答目標・後処理を設計に合わせて更新します\(後処理の方式が OPTIONAL です/.test(plan2), `このアプリが作ったキューは設定の更新を計画する: ${plan2}`);
+    assert(/キュー詳細_既存既存\(触らない\)/.test(plan2), '他で作られたキューは触らない');
+    const writes2 = store.writes.length;
+    await page.click('#runBtn');
+    await page.waitForSelector('.modal');
+    assert((await page.textContent('.modal')).includes('[設定を更新] キュー「詳細_新規」'), '確認ダイアログに更新するキューの名前を出す');
+    await page.click('.modal [data-act="ok"]');
+    await page.waitForFunction(() => /設定を更新/.test(document.querySelector('#resultArea')?.textContent || ''), null, { timeout: 60000 });
+    const after = store.queues.find(q => q.name === '詳細_新規');
+    assert(after.acwSettings.wrapupPrompt === 'MANDATORY_TIMEOUT' && after.acwSettings.timeoutMs === 60000, `後処理を設計に戻す: ${JSON.stringify(after.acwSettings)}`);
+    assert(after.skillEvaluationMethod === 'BEST' && after.mediaSettings.call.alertingTimeoutSeconds === 15 && after.mediaSettings.call.serviceLevel.durationMs === 20000, `他の項目は変えない: ${JSON.stringify(after)}`);
+    assert(store.writes.slice(writes2).every(w => !w.includes('q-existing')) && store.writes.slice(writes2).some(w => w.startsWith('PUT routing/queues/')), `このアプリが作ったキューだけを更新する: ${store.writes.slice(writes2)}`);
+    await page.click('#toTest');
+    await page.click('#verifyBtn');
+    await page.waitForFunction(() => /キュー詳細_新規✓ 設計どおり/.test(document.querySelector('#verifyArea')?.textContent || ''), null, { timeout: 30000 });
+
     assert(!errors.length, `コンソールエラー: ${errors.join(' | ')}`);
   } finally {
     await close();
