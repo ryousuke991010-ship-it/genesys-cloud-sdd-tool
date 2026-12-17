@@ -7,7 +7,7 @@
 
 export const SKILLS = [
   { id: 'routing', icon: '🧭', label: 'ルーティング', builds: 'ACDスキル・後処理コード・キュー',
-    knowledge: 'キュー名は利用者が画面で見て分かる日本語に。問い合わせの種類ごとにキューを分け、必要なスキルを queues[].skills に書く。後処理コードは応対結果の集計に使う分類にする。応答目標(例: 80%を20秒以内)が決まれば queues[].serviceLevel { percent, seconds } に、後処理(ACW)の方式は queues[].acw { mode, timeoutSeconds }(mode は OPTIONAL / MANDATORY / MANDATORY_TIMEOUT / MANDATORY_FORCED_TIMEOUT / AGENT_REQUESTED。時間で終了する方式は制限秒数も)に書く。決まっていなければ書かない。' },
+    knowledge: 'キュー名は利用者が画面で見て分かる日本語に。問い合わせの種類ごとにキューを分け、必要なスキルを queues[].skills に書く。後処理コードは応対結果の集計に使う分類にする。応答目標(例: 80%を20秒以内)が決まれば queues[].serviceLevel { percent, seconds } に、後処理(ACW)の方式は queues[].acw { mode, timeoutSeconds }(mode は OPTIONAL / MANDATORY / MANDATORY_TIMEOUT / MANDATORY_FORCED_TIMEOUT / AGENT_REQUESTED。時間で終了する方式は制限秒数も)に書く。エージェントを呼び出し続ける時間(秒)が決まれば queues[].alertingSeconds に書く。決まっていなければ書かない。' },
   { id: 'schedule', icon: '🕘', label: '営業時間', builds: 'スケジュール・スケジュールグループ',
     knowledge: '日をまたぐ営業時間は2つに分ける。祝日・年末年始などの休業日は holidays に日付で書く。' },
   { id: 'callFlow', icon: '📞', label: '着信フロー(IVR)', builds: '着信フロー(営業時間内・時間外・休業日)の作成と公開',

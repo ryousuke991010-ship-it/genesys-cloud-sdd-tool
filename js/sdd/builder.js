@@ -139,7 +139,7 @@ export async function buildPlan(spec, onProgress = () => {}, knownIds = new Set(
   const push = it => items.push({ status: 'pending', ...it });
   spec.skills.forEach(n => push({ type: 'skill', name: n, payload: { name: n } }));
   spec.wrapupCodes.forEach(n => push({ type: 'wrapup', name: n, payload: { name: n } }));
-  spec.queues.forEach(q => push({ type: 'queue', name: q.name, payload: queuePayload(q), detailed: Boolean(q.serviceLevel || q.acw) }));
+  spec.queues.forEach(q => push({ type: 'queue', name: q.name, payload: queuePayload(q), detailed: Boolean(q.serviceLevel || q.acw || q.alertingSeconds != null) }));
   spec.hours.forEach(h => {
     const name = scheduleName(spec, h.name);
     push({ type: 'schedule', name, role: 'open', payload: schedulePayload('hours', h, name) });
@@ -262,9 +262,9 @@ async function planItem(it, { knownIds, planned, userOf }) {
       if (found && it.type === 'queue' && it.detailed && isManaged(found, knownIds)) {
         // このアプリが作ったキュー: 設計の応答目標・後処理と違えば、その2つだけを更新する(版の積み増しと同じく、このアプリが作ったものに限る)
         const diffs = compareQueue(await gcGet(`${P.queue}/${encodeURIComponent(found.id)}`), it.payload);
-        if (diffs.length) { it.status = 'update'; it.note = `応答目標・後処理を設計に合わせて更新します(${diffs.join(' / ')})`; }
+        if (diffs.length) { it.status = 'update'; it.note = `応答目標・呼び出し時間・後処理を設計に合わせて更新します(${diffs.join(' / ')})`; }
       } else if (found && it.type === 'queue' && it.detailed) {
-        it.note = [it.note, '既存のキューのため、応答目標・後処理の設定は変更しません'].filter(Boolean).join(' / ');
+        it.note = [it.note, '既存のキューのため、応答目標・呼び出し時間・後処理の設定は変更しません'].filter(Boolean).join(' / ');
         // 他で作られたキューは検証の対象外にする(設定の違いは参考として出す)。このアプリが作ったキューは違えば不一致にする
         if (!knownIds.has(found.id)) it.foreign = true;
       }
@@ -283,7 +283,10 @@ async function tableRowKeys(tableId) {
  */
 function queuePayload(q) {
   const p = { name: q.name, description: q.description || undefined };
-  if (q.serviceLevel) p.mediaSettings = { call: { serviceLevel: { percentage: q.serviceLevel.percent / 100, durationMs: q.serviceLevel.seconds * 1000 } } };
+  const call = {};
+  if (q.serviceLevel) call.serviceLevel = { percentage: q.serviceLevel.percent / 100, durationMs: q.serviceLevel.seconds * 1000 };
+  if (q.alertingSeconds != null) call.alertingTimeoutSeconds = q.alertingSeconds; // 公開API仕様 MediaSettings.alertingTimeoutSeconds(秒)
+  if (Object.keys(call).length) p.mediaSettings = { call };
   if (q.acw) p.acwSettings = { wrapupPrompt: q.acw.mode, ...(q.acw.timeoutSeconds != null && q.acw.mode !== 'MANDATORY' && q.acw.mode !== 'OPTIONAL' ? { timeoutMs: q.acw.timeoutSeconds * 1000 } : {}) };
   return p;
 }
@@ -366,8 +369,9 @@ async function executeItem(spec, it, items, onProgress) {
       const cur = await gcGet(`${P.queue}/${encodeURIComponent(it.id)}`);
       if (!cur?.id) throw new Error('更新するキューを取得できませんでした。');
       const body = { ...cur };
-      if (it.payload.mediaSettings?.call?.serviceLevel) {
-        body.mediaSettings = { ...(cur.mediaSettings || {}), call: { ...(cur.mediaSettings?.call || {}), serviceLevel: it.payload.mediaSettings.call.serviceLevel } };
+      if (it.payload.mediaSettings?.call) {
+        // 電話の設定のうち、設計に書いた項目(応答目標・呼び出し時間)だけを差し替える
+        body.mediaSettings = { ...(cur.mediaSettings || {}), call: { ...(cur.mediaSettings?.call || {}), ...it.payload.mediaSettings.call } };
       }
       if (it.payload.acwSettings) body.acwSettings = it.payload.acwSettings;
       await gcWrite('PUT', `${P.queue}/${encodeURIComponent(it.id)}`, body);
@@ -560,6 +564,8 @@ function compareQueue(actual, payload) {
       diffs.push(`応答目標が ${got ? `${Math.round((got.percentage || 0) * 100)}% / ${(got.durationMs || 0) / 1000}秒` : '未設定'} です(設計 ${Math.round(want.percentage * 100)}% / ${want.durationMs / 1000}秒)`);
     }
   }
+  const alert = payload.mediaSettings?.call?.alertingTimeoutSeconds;
+  if (alert != null && actual?.mediaSettings?.call?.alertingTimeoutSeconds !== alert) diffs.push(`呼び出し時間が ${actual?.mediaSettings?.call?.alertingTimeoutSeconds ?? '未設定'}秒です(設計 ${alert}秒)`);
   const acw = payload.acwSettings;
   if (acw) {
     const got = actual?.acwSettings;

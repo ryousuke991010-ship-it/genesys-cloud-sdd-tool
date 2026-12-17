@@ -16,7 +16,7 @@ export const SPEC_SCHEMA_TEXT = `{
   "skills": ["ACDスキル名"],
   "wrapupCodes": ["後処理コード名"],
   "queues": [ { "name": "キュー名", "description": "役割", "skills": ["このキューで必要なスキル名"],
-                "serviceLevel": { "percent": 80, "seconds": 20 },
+                "serviceLevel": { "percent": 80, "seconds": 20 }, "alertingSeconds": 8,
                 "acw": { "mode": "OPTIONAL|MANDATORY|MANDATORY_TIMEOUT|MANDATORY_FORCED_TIMEOUT|AGENT_REQUESTED", "timeoutSeconds": 60 } } ],
   "ivr": {
     "greeting": "冒頭アナウンス",
@@ -136,7 +136,7 @@ export function normalizeSpec(raw) {
     wrapupCodes: strList(s.wrapupCodes),
     queues: (Array.isArray(s.queues) ? s.queues : []).map(q => ({
       name: str(q?.name), description: str(q?.description), skills: strList(q?.skills),
-      serviceLevel: normServiceLevel(q?.serviceLevel), acw: normAcw(q?.acw)
+      serviceLevel: normServiceLevel(q?.serviceLevel), acw: normAcw(q?.acw), alertingSeconds: num(q?.alertingSeconds)
     })).filter(q => q.name),
     ivr: {
       greeting: str(ivr.greeting),
@@ -208,6 +208,7 @@ export function lintSpec(spec) {
     const sl = q.serviceLevel;
     if (sl && !(sl.percent >= 1 && sl.percent <= 100)) add('error', `キュー「${q.name}」の応答目標の割合は1〜100(%)で指定してください。`);
     if (sl && !(Number.isInteger(sl.seconds) && sl.seconds >= 1)) add('error', `キュー「${q.name}」の応答目標の秒数は1以上の整数で指定してください。`);
+    if (q.alertingSeconds != null && !(Number.isInteger(q.alertingSeconds) && q.alertingSeconds >= 1)) add('error', `キュー「${q.name}」の呼び出し時間は1以上の整数(秒)で指定してください。`);
     const acw = q.acw;
     if (acw && TIMEOUT_ACW_MODES.includes(acw.mode) && acw.mode !== 'AGENT_REQUESTED' && acw.timeoutSeconds == null) add('error', `キュー「${q.name}」の後処理「${ACW_LABEL[acw.mode]}」には制限時間(秒)が必要です。`);
     if (acw && acw.timeoutSeconds != null && !(Number.isInteger(acw.timeoutSeconds) && acw.timeoutSeconds >= 1 && acw.timeoutSeconds <= 3600)) add('error', `キュー「${q.name}」の後処理の制限時間は1〜3600秒の整数で指定してください。`);
@@ -313,7 +314,7 @@ export function lintSpec(spec) {
 const FIELD_LABEL = {
   description: '説明', summary: '概要', skills: 'スキル', days: '曜日', open: '開始', close: '終了', date: '日付', queues: 'キュー',
   name: '名前', key: 'キー列', columns: '列', rows: '行', type: '型', question: '最初の質問', noMatch: '聞き取れない時', intents: 'インテント',
-  utterances: '発話例', serviceLevel: '応答目標', percent: '割合(%)', seconds: '秒', acw: '後処理', mode: '方式', timeoutSeconds: '制限時間(秒)', language: '言語', role: '役割', instructions: 'ガイドライン', guardrails: 'ガードレール',
+  utterances: '発話例', serviceLevel: '応答目標', percent: '割合(%)', seconds: '秒', acw: '後処理', mode: '方式', timeoutSeconds: '制限時間(秒)', alertingSeconds: '呼び出し時間(秒)', language: '言語', role: '役割', instructions: 'ガイドライン', guardrails: 'ガードレール',
   userExitMessage: '終了時の言葉', escalationMessage: 'オペレーターにつなぐ時の言葉', guardrailMessage: 'ガードレールの言葉',
   guardrailThreshold: 'ガードレールの回数', guardrailCrossedMessage: 'ガードレール超過時の言葉', proficiency: '習熟度',
   greeting: 'あいさつ', menu: 'メニュー', noInput: '無入力時', afterHoursMessage: '時間外の案内', holidayMessage: '休業日の案内',

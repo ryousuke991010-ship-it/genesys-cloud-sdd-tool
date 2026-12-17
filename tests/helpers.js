@@ -155,7 +155,8 @@ async function mockGenesys(page) {
     const e = coll.find(x => x.id === id);
     if (method === 'GET') return e ? json(e) : json({ message: 'nf' }, 404);
     if (method === 'POST') { const ne = { ...body, id: nid(COLL[key]) }; coll.push(ne); return json(ne); }
-    if (method === 'PUT') { Object.assign(e, body, { version: (e.version || 1) + 1 }); return json(e); }
+    // PUT は公開API仕様どおり全体を置き換える(送らなかった項目は消える。送り忘れを見つけられるように)
+    if (method === 'PUT') { const version = (e.version || 1) + 1; Object.keys(e).forEach(k => { if (k !== 'id') delete e[k]; }); Object.assign(e, body, { id: e.id, version }); return json(e); }
     return json({}, 405);
   });
   return store;
