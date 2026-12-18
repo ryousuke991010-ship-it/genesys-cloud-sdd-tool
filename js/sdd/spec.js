@@ -16,7 +16,7 @@ export const SPEC_SCHEMA_TEXT = `{
   "skills": ["ACDスキル名"],
   "wrapupCodes": ["後処理コード名"],
   "queues": [ { "name": "キュー名", "description": "役割", "skills": ["このキューで必要なスキル名"],
-                "serviceLevel": { "percent": 80, "seconds": 20 }, "alertingSeconds": 8,
+                "serviceLevel": { "percent": 80, "seconds": 20 }, "alertingSeconds": 8, "language": "ja-JP",
                 "acw": { "mode": "OPTIONAL|MANDATORY|MANDATORY_TIMEOUT|MANDATORY_FORCED_TIMEOUT|AGENT_REQUESTED", "timeoutSeconds": 60 } } ],
   "ivr": {
     "greeting": "冒頭アナウンス",
@@ -69,6 +69,12 @@ function normServiceLevel(v) {
   if (!v || typeof v !== 'object') return null;
   const percent = num(v.percent), seconds = num(v.seconds);
   return percent == null || seconds == null ? null : { percent, seconds };
+}
+/** 言語コードを正規の書き方にそろえる(ja-jp → ja-JP、zh-hant-tw → zh-Hant-TW)。組織とのくい違いで更新を繰り返さないため */
+export function canonicalLang(v) {
+  const s = str(v).replace(/_/g, '-');
+  if (!s) return '';
+  return s.split('-').map((p, i) => (i === 0 ? p.toLowerCase() : p.length === 4 ? p[0].toUpperCase() + p.slice(1).toLowerCase() : p.length === 2 ? p.toUpperCase() : p)).join('-');
 }
 /** 後処理の方式と制限時間(秒) */
 function normAcw(v) {
@@ -136,7 +142,7 @@ export function normalizeSpec(raw) {
     wrapupCodes: strList(s.wrapupCodes),
     queues: (Array.isArray(s.queues) ? s.queues : []).map(q => ({
       name: str(q?.name), description: str(q?.description), skills: strList(q?.skills),
-      serviceLevel: normServiceLevel(q?.serviceLevel), acw: normAcw(q?.acw), alertingSeconds: num(q?.alertingSeconds)
+      serviceLevel: normServiceLevel(q?.serviceLevel), acw: normAcw(q?.acw), alertingSeconds: num(q?.alertingSeconds), language: canonicalLang(q?.language)
     })).filter(q => q.name),
     ivr: {
       greeting: str(ivr.greeting),
@@ -208,6 +214,7 @@ export function lintSpec(spec) {
     const sl = q.serviceLevel;
     if (sl && !(sl.percent >= 1 && sl.percent <= 100)) add('error', `キュー「${q.name}」の応答目標の割合は1〜100(%)で指定してください。`);
     if (sl && !(Number.isInteger(sl.seconds) && sl.seconds >= 1)) add('error', `キュー「${q.name}」の応答目標の秒数は1以上の整数で指定してください。`);
+    if (q.language && !/^[a-z]{2,3}(-[A-Za-z0-9]{2,8})*$/.test(q.language)) add('error', `キュー「${q.name}」の言語は言語コード(例: ja-JP)で指定してください。`);
     if (q.alertingSeconds != null && !(Number.isInteger(q.alertingSeconds) && q.alertingSeconds >= 1)) add('error', `キュー「${q.name}」の呼び出し時間は1以上の整数(秒)で指定してください。`);
     const acw = q.acw;
     if (acw && TIMEOUT_ACW_MODES.includes(acw.mode) && acw.mode !== 'AGENT_REQUESTED' && acw.timeoutSeconds == null) add('error', `キュー「${q.name}」の後処理「${ACW_LABEL[acw.mode]}」には制限時間(秒)が必要です。`);

@@ -17,7 +17,7 @@
 - [ ] AVA: データアクションのツール連携(入力・出力の型。ava-mcp の data_actions / genesys-ava-skills の sage-api-schema.md を根拠にする)
 - [ ] メッセージ(チャット)・メールの入口フロー(公式Archyサンプル defaultInboundMessageFlow / basic を根拠にする)
 - [ ] 設計書の変更をGitHubのプルリクエストにして、レビュー後に構築する流れ(保存先がGitHubの時)
-- [ ] キューの詳細設定(続き): 言語(言語スキル。routing/languages とキューの割り当て方を公開API仕様で確かめてから)。応答目標・後処理・呼び出し時間は追加済み
+- [ ] キューの詳細設定(続き): 言語スキル(routing/languages)によるエージェントの振り分け。キューの既定の言語・応答目標・後処理・呼び出し時間は追加済み
 
 ### 実組織での確認待ち(夜間ジョブは触らない)
 - [ ] `/api/v2/flows/jobs` の署名付きURLへのアップロード(CORS)・公開まで行うか・再取り込みが新しい版になるか
@@ -28,6 +28,7 @@
 - [ ] 着信フローからボットフロー/AVAを呼び出すYAML(Architectで作ったフローを書き出して根拠にする)
 
 ## 済み
+- 2026-12-19 キューの詳細設定: キューの既定の言語(公開API仕様 defaultMediaLanguage。言語コード)を設計書に追加。作成・このアプリが作ったキューの更新・検証に対応(tests/queue-settings.spec.js)
 - 2026-12-18 キューの詳細設定: 呼び出し時間(秒)を設計書に追加(公開API仕様 MediaSettings.alertingTimeoutSeconds)。作成・このアプリが作ったキューの更新・検証に対応。テスト用の組織の模擬の更新(PUT)を、実際と同じく全体の置き換えにした(tests/queue-settings.spec.js)
 - 2026-12-17 キューの詳細設定: このアプリが作ったキューは、設計の応答目標・後処理と違えば、その2つだけを更新する(今の内容を取り直して差し替え、PUT /api/v2/routing/queues/{id})。他で作られたキューは変えない(tests/queue-settings.spec.js 4)
 - 2026-12-16 キューの詳細設定: 応答目標(何%を何秒以内)と後処理(ACW)の方式・制限時間を設計書に追加。新しく作るキューにだけ公開API仕様の形(mediaSettings.call.serviceLevel / acwSettings)で設定し、既存のキューは変更しない。検証で取り直して比べる(tests/queue-settings.spec.js)
