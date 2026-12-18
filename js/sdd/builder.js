@@ -99,14 +99,16 @@ async function findUserByEmail(email) {
   return list.find(u => (u.email || '').toLowerCase() === email) || null;
 }
 
-async function listAll(path) {
+/** strict: 上限ページまで読んでも続きがある時、黙って打ち切らずに例外にする(取りこぼしが誤判定につながる時に使う) */
+async function listAll(path, { maxPages = 20, strict = false } = {}) {
   const out = [];
-  for (let page = 1; page <= 20; page++) {
+  for (let page = 1; page <= maxPages; page++) {
     const data = await gcGet(`${path}${path.includes('?') ? '&' : '?'}pageSize=100&pageNumber=${page}`);
     if (!data || !Array.isArray(data.entities)) throw new Error(`${path.split('?')[0]} の応答形式が想定と違います。`);
     out.push(...data.entities);
-    if (data.entities.length < 100 || page >= (data.pageCount || 1)) break;
+    if (data.entities.length < 100 || page >= (data.pageCount || 1)) return out;
   }
+  if (strict) throw new Error(`件数が多すぎて全件を確認できません(${maxPages * 100}件まで)。Genesys Cloudの画面で確認してください。`);
   return out;
 }
 
@@ -137,7 +139,7 @@ export async function buildPlan(spec, onProgress = () => {}, knownIds = new Set(
   const push = it => items.push({ status: 'pending', ...it });
   spec.skills.forEach(n => push({ type: 'skill', name: n, payload: { name: n } }));
   spec.wrapupCodes.forEach(n => push({ type: 'wrapup', name: n, payload: { name: n } }));
-  spec.queues.forEach(q => push({ type: 'queue', name: q.name, payload: { name: q.name, description: q.description || undefined } }));
+  spec.queues.forEach(q => push({ type: 'queue', name: q.name, payload: queuePayload(q), detailed: Boolean(q.serviceLevel || q.acw || q.alertingSeconds != null || q.language) }));
   spec.hours.forEach(h => {
     const name = scheduleName(spec, h.name);
     push({ type: 'schedule', name, role: 'open', payload: schedulePayload('hours', h, name) });
@@ -185,7 +187,7 @@ async function planItem(it, { knownIds, planned, userOf }) {
       const found = await findByName(P.flow, it.name, `&type=${it.type === 'flow' ? 'INBOUNDCALL' : 'BOT'}`);
       it.id = found?.id || null;
       it.status = !found ? 'create' : isManaged(found, knownIds) ? 'update' : 'exists';
-      if (it.status === 'exists') it.error = 'このアプリ以外で作られた同名のフローのため、変更しません。';
+      if (it.status === 'exists') { it.foreign = true; it.note = 'このアプリ以外で作られた同名のフローのため、変更しません。'; } // 失敗ではないので補足として出す
       return;
     }
     case 'ivr': {
@@ -200,8 +202,11 @@ async function planItem(it, { knownIds, planned, userOf }) {
         const other = used.find(x => x.id !== it.id && (x.dnis || []).includes(n));
         if (other) problems.push(`${n} は別のコールルーティング「${other.name}」で使用中です(取り上げません)`);
       }
-      if (it.status === 'exists') problems.push('このアプリ以外で作られた同名のコールルーティングのため、変更しません。');
-      if (problems.length) { it.status = it.status === 'exists' ? 'exists' : 'error'; it.error = problems.join(' / '); }
+      if (it.status === 'exists') {
+        it.foreign = true;
+        // 触らないので、番号の問題も含めて補足として出す(失敗ではない)
+        it.note = ['このアプリ以外で作られた同名のコールルーティングのため、変更しません。', ...problems].join(' / ');
+      } else if (problems.length) { it.status = 'error'; it.error = problems.join(' / '); }
       return;
     }
     case 'agentSkill':
@@ -216,7 +221,7 @@ async function planItem(it, { knownIds, planned, userOf }) {
       if (!found && !planned(kind).has(target)) { it.status = 'error'; it.error = `${TYPE_LABEL[kind]}「${target}」が組織にも設計にもありません。`; return; }
       if (found) {
         const has = it.type === 'agentSkill' ? (await userSkillIds(user.id)).has(found.id) : (await userQueueIds(user.id)).has(found.id);
-        if (has) { it.status = 'exists'; it.error = '付与済み'; return; }
+        if (has) { it.status = 'exists'; it.note = '付与済み'; it.targetId = found.id; it.id = user.id; return; } // 検証で付与済みを確かめられるよう、対象を覚えておく
       }
       it.status = 'create';
       return;
@@ -225,19 +230,66 @@ async function planItem(it, { knownIds, planned, userOf }) {
       const found = await findAva(it.name);
       it.id = found?.id || null;
       it.status = !found ? 'create' : knownIds.has(found.id) ? 'update' : 'exists';
-      if (it.status === 'exists') it.error = 'このアプリ以外で作られた同名のAVAのため、版を追加しません。';
+      if (it.status === 'exists') { it.foreign = true; it.note = 'このアプリ以外で作られた同名のAVAのため、版を追加しません。'; }
       if (found && it.status === 'update') {
         const check = await validateDefinition(found.id, it.definition);
         if (!check.ok) { it.status = 'error'; it.error = `定義の事前検証で不合格: ${[check.message, ...check.details].join(' / ')}`; }
       }
       return;
     }
+    case 'dataTable': {
+      const found = await findByName(P.dataTable, it.name);
+      it.id = found?.id || null;
+      if (!found) { it.status = 'create'; return; }
+      it.status = 'exists';
+      if (!isManaged(found, knownIds)) { it.foreign = true; it.note = 'このアプリ以外で作られた同名のデータテーブルのため、変更しません。'; return; }
+      // このアプリが作った表で、前回の構築で登録しきれなかった行があれば、その行だけを追加する(既存の行は変更・削除しない)
+      const keys = await tableRowKeys(found.id);
+      const missing = it.rows.filter(r => !keys.has(r.key));
+      if (missing.length) {
+        it.status = 'update';
+        it.addRows = missing;
+        it.note = `設計書の行のうち${missing.length}件が未登録のため、その行だけを追加します(既存の行は変更しません)。`;
+      } else if (knownIds.has(found.id)) it.note = '前回までの構築で作成済み';
+      return;
+    }
     default: {
       const found = await findByName(P[it.type], it.name);
       it.status = found ? 'exists' : 'create';
       it.id = found?.id || null;
+      if (found && knownIds.has(found.id)) it.note = '前回までの構築で作成済み';
+      // 他で作られたキューは変更しない。このアプリが作ったキューは応答目標・後処理だけを更新しうる
+      if (found && it.type === 'queue' && it.detailed && isManaged(found, knownIds)) {
+        // このアプリが作ったキュー: 設計の応答目標・後処理と違えば、その2つだけを更新する(版の積み増しと同じく、このアプリが作ったものに限る)
+        const diffs = compareQueue(await gcGet(`${P.queue}/${encodeURIComponent(found.id)}`), it.payload);
+        if (diffs.length) { it.status = 'update'; it.note = `応答目標・呼び出し時間・後処理・言語を設計に合わせて更新します(${diffs.join(' / ')})`; }
+      } else if (found && it.type === 'queue' && it.detailed) {
+        it.note = [it.note, '既存のキューのため、応答目標・呼び出し時間・後処理・言語の設定は変更しません'].filter(Boolean).join(' / ');
+        // 他で作られたキューは検証の対象外にする(設定の違いは参考として出す)。このアプリが作ったキューは違えば不一致にする
+        if (!knownIds.has(found.id)) it.foreign = true;
+      }
     }
   }
+}
+
+/** データテーブルに登録済みの行のキー(全ページ) */
+async function tableRowKeys(tableId) {
+  return new Set((await listAll(`${P.dataTable}/${encodeURIComponent(tableId)}/rows?showbrief=true`, { maxPages: 100, strict: true })).map(r => String(r.key)));
+}
+
+/**
+ * キュー作成の本文(公開API仕様 CreateQueueRequest)。応答目標は mediaSettings.call.serviceLevel
+ * { percentage: 0〜1, durationMs }、後処理は acwSettings { wrapupPrompt, timeoutMs }
+ */
+function queuePayload(q) {
+  const p = { name: q.name, description: q.description || undefined };
+  const call = {};
+  if (q.serviceLevel) call.serviceLevel = { percentage: q.serviceLevel.percent / 100, durationMs: q.serviceLevel.seconds * 1000 };
+  if (q.alertingSeconds != null) call.alertingTimeoutSeconds = q.alertingSeconds; // 公開API仕様 MediaSettings.alertingTimeoutSeconds(秒)
+  if (Object.keys(call).length) p.mediaSettings = { call };
+  if (q.language) p.defaultMediaLanguage = q.language; // 公開API仕様 defaultMediaLanguage(言語コード。例 en-US)
+  if (q.acw) p.acwSettings = { wrapupPrompt: q.acw.mode, ...(q.acw.timeoutSeconds != null && q.acw.mode !== 'MANDATORY' && q.acw.mode !== 'OPTIONAL' ? { timeoutMs: q.acw.timeoutSeconds * 1000 } : {}) };
+  return p;
 }
 
 /* ---------- 実行 ---------- */
@@ -291,12 +343,15 @@ async function executeItem(spec, it, items, onProgress) {
       return;
     }
     case 'dataTable': {
-      const created = await gcWrite('POST', P.dataTable, it.payload);
-      it.id = created?.id;
-      if (!it.id) return;
+      if (it.status === 'create') {
+        const created = await gcWrite('POST', P.dataTable, it.payload);
+        it.id = created?.id;
+        if (!it.id) return;
+      }
+      const rows = it.status === 'update' ? (it.addRows || []) : it.rows;
       let n = 0;
-      for (const row of it.rows) {
-        onProgress(`データテーブル「${it.name}」に行を追加中… (${++n}/${it.rows.length})`);
+      for (const row of rows) {
+        onProgress(`データテーブル「${it.name}」に行を追加中… (${++n}/${rows.length})`);
         await gcWrite('POST', `${P.dataTable}/${encodeURIComponent(it.id)}/rows`, row);
       }
       return;
@@ -305,6 +360,25 @@ async function executeItem(spec, it, items, onProgress) {
     case 'botFlow':
       it.id = await importFlowYaml(it, onProgress);
       return;
+    case 'queue': {
+      if (it.status !== 'update') {
+        const created = await gcWrite('POST', P.queue, it.payload);
+        it.id = created?.id;
+        return;
+      }
+      // PUT は全体を置き換えるため、今の内容を取り直し、応答目標・後処理だけを設計の値に差し替える(他の項目は変えない)
+      const cur = await gcGet(`${P.queue}/${encodeURIComponent(it.id)}`);
+      if (!cur?.id) throw new Error('更新するキューを取得できませんでした。');
+      const body = { ...cur };
+      if (it.payload.mediaSettings?.call) {
+        // 電話の設定のうち、設計に書いた項目(応答目標・呼び出し時間)だけを差し替える
+        body.mediaSettings = { ...(cur.mediaSettings || {}), call: { ...(cur.mediaSettings?.call || {}), ...it.payload.mediaSettings.call } };
+      }
+      if (it.payload.acwSettings) body.acwSettings = it.payload.acwSettings;
+      if (it.payload.defaultMediaLanguage) body.defaultMediaLanguage = it.payload.defaultMediaLanguage;
+      await gcWrite('PUT', `${P.queue}/${encodeURIComponent(it.id)}`, body);
+      return;
+    }
     case 'ivr': {
       const flowId = kind => idOf('flow', x => x.kind === kind);
       const sg = idOf('scheduleGroup');
@@ -454,9 +528,9 @@ async function verifyItem(spec, it, items) {
       const t = await get(`${P.dataTable}/${encodeURIComponent(it.id)}?expand=schema`);
       const props = t?.schema?.properties || {};
       Object.keys(it.payload.schema.properties).forEach(k => { if (!props[k]) diffs.push(`列「${k}」がありません`); });
-      if (it.rows?.length && it.result === 'created') {
-        const rows = await get(`${P.dataTable}/${encodeURIComponent(it.id)}/rows?pageSize=100&showbrief=true`);
-        const keys = new Set((rows?.entities || []).map(r => r.key));
+      // 作成・行の追加をした表は、設計書の全行が登録されたかを確かめる(途中で失敗した表も含む)
+      if (it.rows?.length && it.result !== 'skipped') {
+        const keys = await tableRowKeys(it.id);
         const missing = it.rows.filter(r => !keys.has(r.key)).length;
         if (missing) diffs.push(`${missing}行が登録されていません`);
       }
@@ -466,6 +540,11 @@ async function verifyItem(spec, it, items) {
       const actual = await get(`${P[it.type]}/${encodeURIComponent(it.id)}`);
       if (actual?.name !== it.name) diffs.push(`名前「${actual?.name}」`);
       if (it.type === 'schedule') diffs.push(...compareSchedule(actual, it.payload));
+      if (it.type === 'queue') {
+        const q = compareQueue(actual, it.payload);
+        // 既存のキューは変更しないので、違いがあれば管理画面での設定を案内する
+        diffs.push(...(it.status === 'exists' && q.length ? [...q, '既存のキューは変更しないため、Genesys Cloudの管理画面で設定してください'] : q));
+      }
       if (it.type === 'scheduleGroup') {
         const ids = role => new Set(items.filter(x => x.type === 'schedule' && x.role === role && x.id).map(x => x.id));
         if (!sameIds(actual.openSchedules, ids('open'))) diffs.push('営業時間スケジュールの組み合わせが設計と違います');
@@ -477,7 +556,40 @@ async function verifyItem(spec, it, items) {
   }
 }
 
+/** キューの応答目標・後処理が設計どおりか(設計に書いた項目だけを比べる) */
+function compareQueue(actual, payload) {
+  const diffs = [];
+  const want = payload.mediaSettings?.call?.serviceLevel;
+  if (want) {
+    const got = actual?.mediaSettings?.call?.serviceLevel;
+    if (!got || Math.abs((got.percentage ?? -1) - want.percentage) > 1e-9 || got.durationMs !== want.durationMs) {
+      diffs.push(`応答目標が ${got ? `${Math.round((got.percentage || 0) * 100)}% / ${(got.durationMs || 0) / 1000}秒` : '未設定'} です(設計 ${Math.round(want.percentage * 100)}% / ${want.durationMs / 1000}秒)`);
+    }
+  }
+  // 言語コードは大文字・小文字の違いを同じとみなす(組織が ja-jp / ja-JP のどちらで返しても更新を繰り返さない)
+  if (payload.defaultMediaLanguage && String(actual?.defaultMediaLanguage || '').toLowerCase() !== payload.defaultMediaLanguage.toLowerCase()) diffs.push(`言語が ${actual?.defaultMediaLanguage || '未設定'} です(設計 ${payload.defaultMediaLanguage})`);
+  const alert = payload.mediaSettings?.call?.alertingTimeoutSeconds;
+  if (alert != null && actual?.mediaSettings?.call?.alertingTimeoutSeconds !== alert) diffs.push(`呼び出し時間が ${actual?.mediaSettings?.call?.alertingTimeoutSeconds ?? '未設定'}秒です(設計 ${alert}秒)`);
+  const acw = payload.acwSettings;
+  if (acw) {
+    const got = actual?.acwSettings;
+    if (got?.wrapupPrompt !== acw.wrapupPrompt) diffs.push(`後処理の方式が ${got?.wrapupPrompt || '未設定'} です(設計 ${acw.wrapupPrompt})`);
+    if (acw.timeoutMs != null && got?.timeoutMs !== acw.timeoutMs) diffs.push(`後処理の制限時間が ${got?.timeoutMs != null ? got.timeoutMs / 1000 : '未設定'}秒です(設計 ${acw.timeoutMs / 1000}秒)`);
+  }
+  return diffs;
+}
+
 /** 作成済み・既存の各要素を組織から取り直して、設計書どおりかを確認する */
+/** 同名の設定が他で作られていて、このアプリが触らなかった項目か(以前の構築記録は理由の文言で見分ける) */
+const isForeign = it => it.status === 'exists' && (it.foreign || /このアプリ以外で作られた/.test(`${it.note || ''}${it.error || ''}`));
+
+/**
+ * 他で作られた設定でも、この構築が頼っているもの: コールルーティング(設計の電話番号の入口)と、
+ * このアプリのコールルーティングが指す着信フロー。これらは対象外にせず合否に数える(「不一致 0」と誤って見せない)
+ */
+const usedByThisBuild = (it, items) => it.type === 'ivr'
+  || (it.type === 'flow' && items.some(x => x.type === 'ivr' && !isForeign(x) && x.status !== 'error'));
+
 export async function verifyPlan(spec, items, onProgress = () => {}) {
   const results = [];
   let n = 0;
@@ -494,6 +606,16 @@ export async function verifyPlan(spec, items, onProgress = () => {}) {
     onProgress(`検証中… (${++n}) ${it.name}`);
     try {
       const diffs = await verifyItem(spec, it, items);
+      if (isForeign(it) && usedByThisBuild(it, items)) {
+        // 触らなかったが、この構築(電話の入口)が使うもの: 設計書と違えば電話が設計どおりに流れないので、合否に数える
+        results.push({ type: it.type, name: it.name, ok: diffs.length === 0, detail: diffs.length ? `他で作られた設定のため触っていませんが、この構築が使うため設計書と比べています: ${diffs.join(' / ')}` : '設計どおり(他で作られた設定)' });
+        continue;
+      }
+      if (isForeign(it)) {
+        // 他で作られて触らなかった設定は、設計書どおりでなくて当然なので合否に数えない(違いは参考として出す)
+        results.push({ type: it.type, name: it.name, ok: null, detail: diffs.length ? `他で作られた設定のため触っていません(設計書との違い・参考: ${diffs.join(' / ')})` : '他で作られた設定のため触っていません(設計書の内容と一致)' });
+        continue;
+      }
       results.push({ type: it.type, name: it.name, ok: diffs.length === 0, detail: diffs.length ? diffs.join(' / ') : '設計どおり' });
     } catch (e) {
       results.push({ type: it.type, name: it.name, ok: false, detail: `取得できませんでした: ${e.message}` });

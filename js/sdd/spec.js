@@ -15,7 +15,9 @@ export const SPEC_SCHEMA_TEXT = `{
   "holidays": [ { "name": "年末休業", "date": "2026-12-31" } ],
   "skills": ["ACDスキル名"],
   "wrapupCodes": ["後処理コード名"],
-  "queues": [ { "name": "キュー名", "description": "役割", "skills": ["このキューで必要なスキル名"] } ],
+  "queues": [ { "name": "キュー名", "description": "役割", "skills": ["このキューで必要なスキル名"],
+                "serviceLevel": { "percent": 80, "seconds": 20 }, "alertingSeconds": 8, "language": "ja-JP",
+                "acw": { "mode": "OPTIONAL|MANDATORY|MANDATORY_TIMEOUT|MANDATORY_FORCED_TIMEOUT|AGENT_REQUESTED", "timeoutSeconds": 60 } } ],
   "ivr": {
     "greeting": "冒頭アナウンス",
     "menu": [ { "digit": "1", "label": "メニュー名", "action": "queue|message|disconnect", "target": "キュー名 または 読み上げ文" } ],
@@ -57,6 +59,29 @@ const str = v => (typeof v === 'string' ? v.trim() : v == null ? '' : String(v).
 const strList = v => [...new Set((Array.isArray(v) ? v : []).map(str).filter(Boolean))];
 const arr = v => (Array.isArray(v) ? v : []);
 const COLUMN_TYPES = ['string', 'integer', 'number', 'boolean'];
+/* キューの後処理(ACW)の方式。公開API仕様 AcwSettings.wrapupPrompt の値。timeoutMs を使えるのは TIMEOUT_ACW_MODES だけ */
+export const ACW_MODES = ['OPTIONAL', 'MANDATORY', 'MANDATORY_TIMEOUT', 'MANDATORY_FORCED_TIMEOUT', 'AGENT_REQUESTED'];
+export const ACW_LABEL = { OPTIONAL: '任意', MANDATORY: '必須', MANDATORY_TIMEOUT: '必須(時間で終了)', MANDATORY_FORCED_TIMEOUT: '必須(時間で強制終了)', AGENT_REQUESTED: 'エージェントが要求した時' };
+const TIMEOUT_ACW_MODES = ['MANDATORY_TIMEOUT', 'MANDATORY_FORCED_TIMEOUT', 'AGENT_REQUESTED'];
+const num = v => (v === '' || v == null || !Number.isFinite(Number(v)) ? null : Number(v));
+/** 応答目標(何%を何秒以内に応答)。どちらかが無ければ設定しない */
+function normServiceLevel(v) {
+  if (!v || typeof v !== 'object') return null;
+  const percent = num(v.percent), seconds = num(v.seconds);
+  return percent == null || seconds == null ? null : { percent, seconds };
+}
+/** 言語コードを正規の書き方にそろえる(ja-jp → ja-JP、zh-hant-tw → zh-Hant-TW)。組織とのくい違いで更新を繰り返さないため */
+export function canonicalLang(v) {
+  const s = str(v).replace(/_/g, '-');
+  if (!s) return '';
+  return s.split('-').map((p, i) => (i === 0 ? p.toLowerCase() : p.length === 4 ? p[0].toUpperCase() + p.slice(1).toLowerCase() : p.length === 2 ? p.toUpperCase() : p)).join('-');
+}
+/** 後処理の方式と制限時間(秒) */
+function normAcw(v) {
+  if (!v || typeof v !== 'object') return null;
+  const mode = str(v.mode).toUpperCase();
+  return ACW_MODES.includes(mode) ? { mode, timeoutSeconds: num(v.timeoutSeconds) } : null;
+}
 export const AVA_LIMITS = { role: 5000, instructions: 50, instruction: 1000, guardrail: 4000 };
 const TIME_RE = /^([01]\d|2[0-3]):[0-5]\d$/;
 const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
@@ -73,12 +98,38 @@ function normAction(a) {
   return { action, target: str(a.target) };
 }
 
+const SPEC_KEYS = ['business', 'timeZone', 'hours', 'holidays', 'skills', 'wrapupCodes', 'queues', 'ivr', 'callRouting', 'agents', 'dataTables', 'botFlows', 'ava', 'openQuestions'];
+const isObj = v => Boolean(v) && typeof v === 'object' && !Array.isArray(v);
+const hasSpecKey = v => isObj(v) && SPEC_KEYS.some(k => k in v);
+
+/**
+ * {"spec": {...}} のように1段包まれて返った設計書をほどく。
+ * 設計書の項目名でないキーの下に設計書が1つだけある時に限り、外側にある設計書の項目(openQuestions等)は中に足す。
+ */
+function unwrapSpec(raw) {
+  if (!isObj(raw)) return raw;
+  const inner = Object.entries(raw).filter(([k, v]) => !SPEC_KEYS.includes(k) && hasSpecKey(v));
+  if (inner.length !== 1) return raw;
+  const outer = Object.fromEntries(Object.entries(raw).filter(([k]) => SPEC_KEYS.includes(k)));
+  return { ...outer, ...inner[0][1] };
+}
+
+/** 正規化した設計書に、業務名・営業時間・キュー・未定事項等の中身が1つでもあるか(設計書の形でない返答を見分ける) */
+export function hasSpecContent(spec) {
+  // 決まっていないことは空のまま openQuestions に書く指示なので、未定事項だけの設計書も中身ありとする
+  return Boolean(spec.business.name || spec.business.summary || spec.ivr.greeting || spec.ivr.menu.length
+    || spec.ivr.afterHoursMessage || spec.ivr.holidayMessage || spec.ivr.noInput
+    || ['hours', 'holidays', 'skills', 'wrapupCodes', 'queues', 'agents', 'dataTables', 'botFlows', 'ava', 'openQuestions'].some(k => spec[k].length)
+    || spec.callRouting.numbers.length);
+}
+
 /** AIが返した設計書を、欠けや揺れがあっても扱える形にそろえる(不正値は捨てずに検査で指摘する) */
 export function normalizeSpec(raw) {
-  const s = raw && typeof raw === 'object' ? raw : {};
-  const ivr = s.ivr && typeof s.ivr === 'object' ? s.ivr : {};
+  const s = isObj(unwrapSpec(raw)) ? unwrapSpec(raw) : {};
+  const ivr = isObj(s.ivr) ? s.ivr : {};
+  const biz = typeof s.business === 'string' ? { name: s.business } : s.business;
   return {
-    business: { name: str(s.business?.name), summary: str(s.business?.summary) },
+    business: { name: str(biz?.name), summary: str(biz?.summary) },
     timeZone: str(s.timeZone) || 'Asia/Tokyo',
     hours: (Array.isArray(s.hours) ? s.hours : []).map(h => ({
       name: str(h?.name),
@@ -90,7 +141,8 @@ export function normalizeSpec(raw) {
     skills: strList(s.skills),
     wrapupCodes: strList(s.wrapupCodes),
     queues: (Array.isArray(s.queues) ? s.queues : []).map(q => ({
-      name: str(q?.name), description: str(q?.description), skills: strList(q?.skills)
+      name: str(q?.name), description: str(q?.description), skills: strList(q?.skills),
+      serviceLevel: normServiceLevel(q?.serviceLevel), acw: normAcw(q?.acw), alertingSeconds: num(q?.alertingSeconds), language: canonicalLang(q?.language)
     })).filter(q => q.name),
     ivr: {
       greeting: str(ivr.greeting),
@@ -158,6 +210,17 @@ export function lintSpec(spec) {
   dupe(spec.hours.map(h => h.name).filter(Boolean), '営業時間');
   dupe(spec.holidays.map(h => h.name).filter(Boolean), '休業日');
   dupe(spec.queues.map(q => q.name), 'キュー');
+  spec.queues.forEach(q => {
+    const sl = q.serviceLevel;
+    if (sl && !(sl.percent >= 1 && sl.percent <= 100)) add('error', `キュー「${q.name}」の応答目標の割合は1〜100(%)で指定してください。`);
+    if (sl && !(Number.isInteger(sl.seconds) && sl.seconds >= 1)) add('error', `キュー「${q.name}」の応答目標の秒数は1以上の整数で指定してください。`);
+    if (q.language && !/^[a-z]{2,3}(-[A-Za-z0-9]{2,8})*$/.test(q.language)) add('error', `キュー「${q.name}」の言語は言語コード(例: ja-JP)で指定してください。`);
+    if (q.alertingSeconds != null && !(Number.isInteger(q.alertingSeconds) && q.alertingSeconds >= 1)) add('error', `キュー「${q.name}」の呼び出し時間は1以上の整数(秒)で指定してください。`);
+    const acw = q.acw;
+    if (acw && TIMEOUT_ACW_MODES.includes(acw.mode) && acw.mode !== 'AGENT_REQUESTED' && acw.timeoutSeconds == null) add('error', `キュー「${q.name}」の後処理「${ACW_LABEL[acw.mode]}」には制限時間(秒)が必要です。`);
+    if (acw && acw.timeoutSeconds != null && !(Number.isInteger(acw.timeoutSeconds) && acw.timeoutSeconds >= 1 && acw.timeoutSeconds <= 3600)) add('error', `キュー「${q.name}」の後処理の制限時間は1〜3600秒の整数で指定してください。`);
+    if (acw && acw.timeoutSeconds != null && !TIMEOUT_ACW_MODES.includes(acw.mode)) add('warn', `キュー「${q.name}」の後処理「${ACW_LABEL[acw.mode]}」では制限時間は使われません。`);
+  });
 
   spec.queues.forEach(q => q.skills.forEach(s => {
     if (!skillNames.has(s)) add('warn', `キュー「${q.name}」が使うスキル「${s}」がスキル一覧にありません。`);
@@ -254,7 +317,66 @@ export function lintSpec(spec) {
   return issues;
 }
 
-/** 2つの版の差分を、名前の追加/削除/変更で表す(変更依頼の確認用) */
+/* 差分の中身の説明に使う項目名(設計書の正規化後の形に合わせる) */
+const FIELD_LABEL = {
+  description: '説明', summary: '概要', skills: 'スキル', days: '曜日', open: '開始', close: '終了', date: '日付', queues: 'キュー',
+  name: '名前', key: 'キー列', columns: '列', rows: '行', type: '型', question: '最初の質問', noMatch: '聞き取れない時', intents: 'インテント',
+  utterances: '発話例', serviceLevel: '応答目標', percent: '割合(%)', seconds: '秒', acw: '後処理', mode: '方式', timeoutSeconds: '制限時間(秒)', alertingSeconds: '呼び出し時間(秒)', language: '言語', role: '役割', instructions: 'ガイドライン', guardrails: 'ガードレール',
+  userExitMessage: '終了時の言葉', escalationMessage: 'オペレーターにつなぐ時の言葉', guardrailMessage: 'ガードレールの言葉',
+  guardrailThreshold: 'ガードレールの回数', guardrailCrossedMessage: 'ガードレール超過時の言葉', proficiency: '習熟度',
+  greeting: 'あいさつ', menu: 'メニュー', noInput: '無入力時', afterHoursMessage: '時間外の案内', holidayMessage: '休業日の案内',
+  label: '名前', action: '動作', target: '行き先'
+};
+const ACTION_LABEL = { queue: 'キューへ', message: '案内', disconnect: '切断' };
+const short = v => { const t = v && typeof v === 'object' ? JSON.stringify(v) : String(v ?? ''); return t ? `「${t.length > 24 ? `${t.slice(0, 24)}…` : t}」` : '(なし)'; };
+const showValue = (field, v) => {
+  if (v && typeof v === 'object' && 'action' in v) return short(`${ACTION_LABEL[v.action] || v.action}${v.target ? ` ${v.target}` : ''}`);
+  if (field === 'action') return short(ACTION_LABEL[v] || v);
+  return short(v);
+};
+/** 一覧の要素を見分ける項目(データテーブルの行はキー、メニューは番号、それ以外は名前) */
+const ID_KEY = { rows: 'key', menu: 'digit' };
+const itemId = (field, x) => (x && typeof x === 'object' ? String(x[ID_KEY[field] || 'name'] ?? JSON.stringify(x)) : String(x));
+const isList = v => Array.isArray(v) || v == null;
+
+/** 同じ名前の項目の、変わった中身を短い文で返す(例: 「スキル: +請求 −一般」「説明: 「a」→「b」」) */
+function fieldChanges(a, b, skip = ['name', 'email']) {
+  const out = [];
+  const keys = [...new Set([...Object.keys(a || {}), ...Object.keys(b || {})])].filter(k => !skip.includes(k));
+  for (const k of keys) {
+    const x = a?.[k], y = b?.[k];
+    if (JSON.stringify(x) === JSON.stringify(y)) continue;
+    const label = FIELD_LABEL[k] || k;
+    if ((Array.isArray(x) || Array.isArray(y)) && isList(x) && isList(y)) {
+      const xs = x || [], ys = y || [];
+      const idKey = ID_KEY[k] || 'name';
+      const ids = list => list.map(v => itemId(k, v));
+      // 見分ける項目が空・重複している一覧は、何番目かで比べる(取り違えて「順番を変更」と誤って示さない)
+      const byPos = [xs, ys].some(l => { const i = ids(l); return i.includes('') || new Set(i).size !== i.length; });
+      const show = v => (byPos ? `${v}件目` : k === 'days' ? DAY_LABEL[v] || v : k === 'menu' ? `${v}番` : v);
+      const entries = l => (byPos ? l.map((v, i) => [String(i + 1), v]) : l.map(v => [itemId(k, v), v]));
+      const A = new Map(entries(xs)), B = new Map(entries(ys));
+      const parts = [];
+      for (const [id, v] of B) {
+        if (!A.has(id)) parts.push(`+${show(id)}`);
+        else if (JSON.stringify(A.get(id)) !== JSON.stringify(v)) {
+          const inner = v && typeof v === 'object' && A.get(id) && typeof A.get(id) === 'object' ? fieldChanges(A.get(id), v, byPos ? [] : [idKey]) : [];
+          parts.push(`${show(id)}を変更${inner.length ? `(${inner.join('、')})` : ''}`);
+        }
+      }
+      for (const id of A.keys()) if (!B.has(id)) parts.push(`−${show(id)}`);
+      if (!parts.length) parts.push('順番を変更');
+      out.push(`${label}: ${parts.join(' ')}`);
+    } else if (x && y && typeof x === 'object' && typeof y === 'object' && !Array.isArray(x) && !Array.isArray(y) && !('action' in x || 'action' in y)) {
+      fieldChanges(x, y).forEach(t => out.push(`${label}の${t}`));
+    } else {
+      out.push(`${label}: ${showValue(k, x)}→${showValue(k, y)}`);
+    }
+  }
+  return out;
+}
+
+/** 2つの版の差分を、名前の追加/削除/変更で表す(変更依頼の確認用)。変更には中身の説明(details)をつける */
 export function diffSpecs(before, after) {
   const out = [];
   const byName = (list, key = 'name') => new Map((list || []).map(x => [typeof x === 'string' ? x : x[key], x]));
@@ -262,7 +384,7 @@ export function diffSpecs(before, after) {
     const A = byName(a, key), B = byName(b, key);
     for (const [n, v] of B) {
       if (!A.has(n)) out.push({ kind: 'add', label, name: n });
-      else if (JSON.stringify(A.get(n)) !== JSON.stringify(v)) out.push({ kind: 'change', label, name: n });
+      else if (JSON.stringify(A.get(n)) !== JSON.stringify(v)) out.push({ kind: 'change', label, name: n, details: typeof v === 'object' ? fieldChanges(A.get(n), v) : [] });
     }
     for (const n of A.keys()) if (!B.has(n)) out.push({ kind: 'remove', label, name: n });
   };
@@ -276,8 +398,9 @@ export function diffSpecs(before, after) {
   cmp('データテーブル', before?.dataTables, after.dataTables);
   cmp('ボットフロー', before?.botFlows, after.botFlows);
   cmp('AVA', before?.ava, after.ava);
-  if (JSON.stringify(before?.ivr) !== JSON.stringify(after.ivr)) out.push({ kind: 'change', label: 'IVR', name: '着信フロー' });
-  if (before?.timeZone !== after.timeZone) out.push({ kind: 'change', label: 'タイムゾーン', name: after.timeZone });
+  if (JSON.stringify(before?.ivr) !== JSON.stringify(after.ivr)) out.push({ kind: 'change', label: 'IVR', name: '着信フロー', details: fieldChanges(before?.ivr, after.ivr) });
+  if (before?.timeZone !== after.timeZone) out.push({ kind: 'change', label: 'タイムゾーン', name: after.timeZone, details: [`${short(before?.timeZone)}→${short(after.timeZone)}`] });
+  if (JSON.stringify(before?.business) !== JSON.stringify(after.business)) out.push({ kind: 'change', label: '業務', name: after.business?.name || '', details: fieldChanges(before?.business, after.business, []) });
   return out;
 }
 

@@ -8,7 +8,7 @@
  *   POST /api/v2/agentic/virtualagents/{id}/sessions/{sid}/turns {inputEvent, previousTurn, version}
  * 定義の形は Platform API の AgenticVirtualAgentVersionDefinition(公開swagger)で確認済み。
  */
-import { gcGet, gcWrite, gcQuery, sleepMs } from '../core/gcApi.js';
+import { gcGet, gcWrite, gcQuery, gcConverse, sleepMs } from '../core/gcApi.js';
 
 export const AVA_BASE = '/api/v2/agentic/virtualagents';
 export const AVA_MARK = 'Genesys SDD Studio';
@@ -96,7 +96,7 @@ export class AvaSession {
 
   /** セッションを始めて最初の挨拶を返す */
   async start() {
-    const s = await gcWrite('POST', this.base, {
+    const s = await gcConverse(this.base, {
       version: this.version,
       channel: { name: 'Messaging', inputModes: ['Text'], outputModes: ['Text'], userAgent: { name: 'GenesysWebWidget' } },
       inputData: {},
@@ -110,7 +110,7 @@ export class AvaSession {
   /** text=null は挨拶の取得(NoOp)。AVAが処理を続ける間(nextAction=NoOp)はNoOpを送り続ける */
   async turn(text) {
     if (this.ended) throw new Error('この会話は終了しています。');
-    const send = t => gcWrite('POST', `${this.base}/${encodeURIComponent(this.id)}/turns`, {
+    const send = t => gcConverse(`${this.base}/${encodeURIComponent(this.id)}/turns`, {
       inputEvent: t == null ? { type: 'NoOp', mode: 'Text' } : { type: 'UserInput', mode: 'Text', alternatives: [{ transcript: { text: t, confidence: 1 } }] },
       ...(this.lastTurnId ? { previousTurn: { id: this.lastTurnId } } : {}),
       version: this.version

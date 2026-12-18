@@ -9,18 +9,20 @@ const MAX_429 = 3;
 const MAX_5XX = 2;
 
 export class GcApiError extends Error {
-  constructor(status, body, method) {
-    super(messageFor(status, body, method));
+  constructor(status, body, method, kind) {
+    super(messageFor(status, body, method, kind));
     this.status = status;
     this.body = body;
   }
 }
 
-function messageFor(status, body, method) {
+function messageFor(status, body, method, kind) {
   const base = body?.message || `Genesys Cloud APIエラー (HTTP ${status})`;
   if (status === 403) return `${base}(権限が足りない可能性があります。ログインしたユーザーのロールと、OAuthクライアントのスコープを確認してください)`;
   if (status === 429) return `${base}(リクエストが集中しています。少し待ってからやり直してください)`;
   if (status >= 500) {
+    // 会話テスト(AVAとのやり取り)は組織の設定を変えないので、反映の確認は要らない。やり直しを促す
+    if (kind === 'conversation') return `${base}(Genesys Cloud側の一時的な問題の可能性があります。会話は組織の設定を変えないので、少し待ってから会話を始め直してください)`;
     return method === 'GET'
       ? `${base}(Genesys Cloud側の一時的な問題の可能性があります。時間をおいて再試行してください)`
       : `${base}(処理が実際には反映されている可能性があります。対象の状態を確認し、未反映の場合だけ再実行してください)`;
@@ -33,7 +35,7 @@ const sleep = ms => new Promise(r => setTimeout(r, ms));
 let pendingWrites = 0;
 export function hasPendingWrites() { return pendingWrites > 0; }
 
-async function request(method, path, body, attempt = 0) {
+async function request(method, path, body, attempt = 0, kind = '') {
   const token = getToken();
   if (!token) throw new Error('Genesys Cloudに未接続です。右上の「Genesys Cloudに接続」から接続してください。');
   const controller = new AbortController();
@@ -57,18 +59,18 @@ async function request(method, path, body, attempt = 0) {
     if (res.status === 429 && attempt < MAX_429) {
       const ra = Number(res.headers.get('Retry-After'));
       await sleep(Math.min(Number.isFinite(ra) && ra > 0 ? ra * 1000 : 1000 * 2 ** attempt, 60000));
-      return request(method, path, body, attempt + 1);
+      return request(method, path, body, attempt + 1, kind);
     }
     if (method === 'GET' && res.status >= 500 && attempt < MAX_5XX) {
       await sleep(400 * (attempt + 1));
-      return request(method, path, body, attempt + 1);
+      return request(method, path, body, attempt + 1, kind);
     }
     if (res.status === 401) {
       logout();
       throw new Error('Genesys Cloudの接続が切れました(有効期限切れ)。もう一度接続してください。');
     }
     const data = res.status === 204 ? null : await res.json().catch(() => null);
-    if (!res.ok) throw new GcApiError(res.status, data, method);
+    if (!res.ok) throw new GcApiError(res.status, data, method, kind);
     return data;
   } finally {
     clearTimeout(timer);
@@ -79,6 +81,12 @@ export const gcGet = path => request('GET', path);
 
 /** 読み取りのためのPOST(検索API・validateOnly等)。組織を変更しないので書き込み件数に数えない */
 export const gcQuery = (path, body) => request('POST', path, body);
+
+/**
+ * 会話テストのやり取り(AVAのセッション開始・発話)。組織の設定は変えないので書き込み件数に数えず、
+ * 5xxの時は「反映を確認して」ではなく、やり直しを案内する。同じ発話を二重に送らないよう5xxでは自動で再試行しない(429は受け付けられていないので再試行する)
+ */
+export const gcConverse = (path, body) => request('POST', path, body, 0, 'conversation');
 
 export async function gcWrite(method, path, body) {
   pendingWrites++;

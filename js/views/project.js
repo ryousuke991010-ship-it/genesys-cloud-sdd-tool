@@ -4,7 +4,7 @@ import { chat, extractJson, configuredProviders, PROVIDERS, modelFor } from '../
 import { getAuthState, onAuthChange } from '../core/genesysAuth.js';
 import { escapeHtml, spinnerHtml, formatDateTime, toast, confirmDialog, setRunState, renderRichText, newId, downloadJson } from '../core/ui.js';
 import { setBusy, navigate, hooks } from '../core/appState.js';
-import { normalizeSpec, lintSpec, diffSpecs, simulateCall, DAY_LABEL } from '../sdd/spec.js';
+import { normalizeSpec, hasSpecContent, lintSpec, diffSpecs, simulateCall, DAY_LABEL, ACW_LABEL } from '../sdd/spec.js';
 import { hearingSystem, specSystem, testCaseSystem, evaluateSystem, avaScenarioSystem, avaUserSimSystem, avaJudgeSystem } from '../sdd/prompts.js';
 import { buildPlan, executePlan, verifyPlan, TYPE_LABEL } from '../sdd/builder.js';
 import { loadAvaGuide, needsAvaKnowledge, SKILLS } from '../sdd/skills.js';
@@ -12,6 +12,7 @@ import { AvaSession, publishVersion } from '../sdd/ava.js';
 import { callFlowYaml, callFlowKinds, botFlowYaml, callFlowName } from '../sdd/flowYaml.js';
 import { PHASES } from './phases.js';
 import { storageSettings } from '../core/sync.js';
+import { specFromOrg } from '../sdd/orgImport.js';
 
 export async function renderProject(container, id, { setTitle }) {
   let project = await getProject(id);
@@ -190,7 +191,9 @@ export async function renderProject(container, id, { setTitle }) {
       const reply = await withAi(toSpecBtn, '設計書を作成中…', async () => ask(specSystem(project, latest()?.spec, await designExtras(latest()?.spec)), convo));
       if (!reply || !alive) return;
       try {
-        project.draftSpec = { spec: normalizeSpec(extractJson(reply)), at: Date.now(), provider: project.provider };
+        const spec = normalizeSpec(extractJson(reply, '設計書'));
+        if (!hasSpecContent(spec)) throw new Error('AIの返答が設計書の形になっていませんでした(業務名・営業時間・キュー・未定事項などが1つもありません)。もう一度「設計書を作成」を押してください。');
+        project.draftSpec = { spec, at: Date.now(), provider: project.provider };
         await save();
         go('design');
       } catch (e) {
@@ -208,7 +211,7 @@ export async function renderProject(container, id, { setTitle }) {
         <div class="spec-block"><h4>業務</h4><p><strong>${escapeHtml(spec.business.name)}</strong></p><p class="muted">${escapeHtml(spec.business.summary)}</p><p class="small muted">タイムゾーン: ${escapeHtml(spec.timeZone)}</p></div>
         <div class="spec-block"><h4>営業時間</h4>${spec.hours.length ? `<ul class="plain">${spec.hours.map(h => `<li><strong>${escapeHtml(h.name)}</strong> ${h.days.map(d => DAY_LABEL[d]).join('')} ${escapeHtml(h.open)}〜${escapeHtml(h.close)}</li>`).join('')}</ul>` : '<span class="muted">未設定</span>'}</div>
         <div class="spec-block"><h4>休業日</h4>${spec.holidays.length ? `<ul class="plain">${spec.holidays.map(h => `<li>${escapeHtml(h.date)} ${escapeHtml(h.name)}</li>`).join('')}</ul>` : '<span class="muted">未設定</span>'}</div>
-        <div class="spec-block"><h4>キュー</h4>${spec.queues.length ? `<ul class="plain">${spec.queues.map(q => `<li><strong>${escapeHtml(q.name)}</strong> <span class="muted">${escapeHtml(q.description)}</span>${q.skills.length ? `<div>${list(q.skills)}</div>` : ''}</li>`).join('')}</ul>` : '<span class="muted">未設定</span>'}</div>
+        <div class="spec-block"><h4>キュー</h4>${spec.queues.length ? `<ul class="plain">${spec.queues.map(q => `<li><strong>${escapeHtml(q.name)}</strong> <span class="muted">${escapeHtml(q.description)}</span>${q.skills.length ? `<div>${list(q.skills)}</div>` : ''}${q.serviceLevel || q.acw || q.alertingSeconds != null || q.language ? `<div class="small muted">${[q.language ? `言語 ${escapeHtml(q.language)}` : '', q.serviceLevel ? `応答目標 ${escapeHtml(String(q.serviceLevel.percent))}%を${escapeHtml(String(q.serviceLevel.seconds))}秒以内` : '', q.alertingSeconds != null ? `呼び出し ${escapeHtml(String(q.alertingSeconds))}秒` : '', q.acw ? `後処理 ${escapeHtml(ACW_LABEL[q.acw.mode] || q.acw.mode)}${q.acw.timeoutSeconds != null ? `(${escapeHtml(String(q.acw.timeoutSeconds))}秒)` : ''}` : ''].filter(Boolean).join(' / ')}</div>` : ''}</li>`).join('')}</ul>` : '<span class="muted">未設定</span>'}</div>
         <div class="spec-block"><h4>ACDスキル</h4>${list(spec.skills)}</div>
         <div class="spec-block"><h4>後処理コード</h4>${list(spec.wrapupCodes)}</div>
         <div class="spec-block spec-wide"><h4>着信フロー(IVR)</h4>
@@ -268,21 +271,44 @@ export async function renderProject(container, id, { setTitle }) {
     const v = latest();
     const shown = draft?.spec || v?.spec;
     if (!shown) {
+      const gc = getAuthState();
       body.innerHTML = `<section class="card empty"><div class="empty-icon">📐</div><p><strong>まだ設計書がありません。</strong><br>ヒアリングで業務について話してから「設計書を作成」を押してください。</p>
-        <button type="button" class="btn btn-primary" id="backHearing">ヒアリングへ</button></section>`;
+        <button type="button" class="btn btn-primary" id="backHearing">ヒアリングへ</button>
+        <p class="small muted">すでに運用中の組織なら、組織のスキル・後処理コード・キューを読み込んで設計書の案にすることもできます(読むだけで、組織は変更しません)。</p>
+        <button type="button" class="btn btn-ghost" id="fromOrgBtn">組織の設定を読み込んで案にする</button></section>`;
       body.querySelector('#backHearing').addEventListener('click', () => go('hearing'));
+      const fromOrgBtn = body.querySelector('#fromOrgBtn');
+      setRunState(fromOrgBtn, gc.connected ? '' : 'Genesys Cloudに接続する');
+      fromOrgBtn.addEventListener('click', async () => {
+        fromOrgBtn.disabled = true;
+        try {
+          const spec = await specFromOrg(project.name, msg => { if (alive && fromOrgBtn.isConnected) fromOrgBtn.innerHTML = spinnerHtml(msg); });
+          if (!alive) return;
+          // 読み込みの間に、ヒアリングから設計書の案・版が作られていたら上書きしない
+          if (project.draftSpec || latest()) { toast('読み込みの間に設計書の案ができたため、組織から読み込んだ内容は使いませんでした。', 'error'); return; }
+          project.draftSpec = { spec, at: Date.now(), provider: 'org' };
+          await save();
+          if (project.phase === 'design' && body.isConnected) renderDesign(body);
+          toast(`組織から読み込みました(スキル${spec.skills.length}件・後処理コード${spec.wrapupCodes.length}件・キュー${spec.queues.length}件)。案を確かめて確定してください`, 'success');
+        } catch (e) {
+          if (!alive) return;
+          toast(e.message, 'error');
+          fromOrgBtn.textContent = '組織の設定を読み込んで案にする';
+          fromOrgBtn.disabled = false;
+        }
+      });
       return;
     }
     const issues = lintSpec(shown);
     const errors = issues.filter(i => i.level === 'error').length;
-    const diff = draft && v ? diffSpecs(v.spec, draft.spec) : null;
+    const diff = draft && v ? diffSpecs(normalizeSpec(v.spec), draft.spec) : null; // 以前の版は今の形にそろえて比べる(項目の追加で変更と誤表示しない)
     body.innerHTML = `
       <section class="card">
         <div class="card-head">
           <h2 class="card-title">${draft ? `設計書の案 <span class="badge badge-warn">未確定</span>` : `設計書 v${v.version} <span class="badge badge-success">確定</span>`}</h2>
-          <span class="muted small">${draft ? `${formatDateTime(draft.at)} に ${escapeHtml(PROVIDERS[draft.provider]?.label || '')} が作成` : `${formatDateTime(v.at)} に確定`}</span>
+          <span class="muted small">${draft ? `${formatDateTime(draft.at)} に ${escapeHtml({ org: '組織からの読み込み', manual: '手直し' }[draft.provider] || PROVIDERS[draft.provider]?.label || '')} で作成` : `${formatDateTime(v.at)} に確定`}</span>
         </div>
-        ${diff ? `<div class="diff"><strong>v${v.version} からの変更:</strong> ${diff.length ? diff.map(d => `<span class="tag tag-${d.kind}">${d.kind === 'add' ? '追加' : d.kind === 'remove' ? '削除' : '変更'} ${escapeHtml(d.label)}「${escapeHtml(d.name)}」</span>`).join('') : '<span class="muted">変更なし</span>'}</div>` : ''}
+        ${diff ? `<div class="diff"><strong>v${v.version} からの変更:</strong> ${diff.length ? diff.map(d => `<span class="tag tag-${d.kind}">${d.kind === 'add' ? '追加' : d.kind === 'remove' ? '削除' : '変更'} ${escapeHtml(d.label)}「${escapeHtml(d.name)}」${d.details?.length ? `: ${escapeHtml(d.details.join(' / '))}` : ''}</span>`).join('') : '<span class="muted">変更なし</span>'}</div>` : ''}
         ${specHtml(shown)}
       </section>
       <div class="bulk-layout">
@@ -347,12 +373,12 @@ export async function renderProject(container, id, { setTitle }) {
   function planTable(items, withResult) {
     const statusBadge = it => {
       if (withResult) {
-        return { created: '<span class="badge badge-success">作成した</span>', updated: '<span class="badge badge-success">新しい版を反映</span>', skipped: '<span class="badge badge-muted">既存のため触らず</span>', manual: '<span class="badge badge-warn">手作業</span>', error: '<span class="badge badge-danger">失敗</span>' }[it.result] || '';
+        return { created: '<span class="badge badge-success">作成した</span>', updated: it.type === 'dataTable' ? '<span class="badge badge-success">不足の行を追加</span>' : it.type === 'queue' ? '<span class="badge badge-success">設定を更新</span>' : '<span class="badge badge-success">新しい版を反映</span>', skipped: '<span class="badge badge-muted">既存のため触らず</span>', manual: '<span class="badge badge-warn">手作業</span>', error: '<span class="badge badge-danger">失敗</span>' }[it.result] || '';
       }
-      return { create: '<span class="badge badge-accent">作成する</span>', update: '<span class="badge badge-accent">新しい版を反映</span>', exists: '<span class="badge badge-muted">既存(触らない)</span>', manual: '<span class="badge badge-warn">手作業</span>', error: '<span class="badge badge-danger">実行しない</span>' }[it.status] || '';
+      return { create: '<span class="badge badge-accent">作成する</span>', update: it.type === 'dataTable' ? '<span class="badge badge-accent">不足の行を追加</span>' : it.type === 'queue' ? '<span class="badge badge-accent">設定を更新</span>' : '<span class="badge badge-accent">新しい版を反映</span>', exists: '<span class="badge badge-muted">既存(触らない)</span>', manual: '<span class="badge badge-warn">手作業</span>', error: '<span class="badge badge-danger">実行しない</span>' }[it.status] || '';
     };
     return `<table class="table"><thead><tr><th>種類</th><th>名前</th><th>${withResult ? '結果' : '計画'}</th><th>補足</th></tr></thead><tbody>
-      ${items.map(it => `<tr><td>${escapeHtml(TYPE_LABEL[it.type])}</td><td>${escapeHtml(it.name)}</td><td>${statusBadge(it)}</td><td class="small ${it.error ? 'fail' : 'muted'}">${escapeHtml(it.error || '')}</td></tr>`).join('')}
+      ${items.map(it => `<tr><td>${escapeHtml(TYPE_LABEL[it.type])}</td><td>${escapeHtml(it.name)}</td><td>${statusBadge(it)}</td><td class="small ${it.error && it.status !== 'exists' && it.result !== 'skipped' ? 'fail' : 'muted'}">${escapeHtml(it.error || it.note || '')}</td></tr>`).join('')}
     </tbody></table>`;
   }
 
@@ -428,14 +454,16 @@ export async function renderProject(container, id, { setTitle }) {
       planBtn.disabled = true;
       setBusy(true);
       try {
-        const knownIds = new Set(project.builds.flatMap(x => x.items.map(i => i.id)).filter(Boolean));
+        // このアプリが作った(または作ろうとして途中で失敗した)もののIDだけ。既存として触らなかったもののIDは含めない
+        const knownIds = new Set(project.builds.flatMap(x => x.items.filter(i => i.status === 'create' || i.status === 'update').map(i => i.id)).filter(Boolean));
         const items = await buildPlan(v.spec, msg => { if (alive) planArea.innerHTML = `<p>${spinnerHtml(msg)}</p>`; }, knownIds);
         if (!alive) return;
         plan = items;
         const c = items.filter(i => i.status === 'create').length;
-        const u = items.filter(i => i.status === 'update').length;
+        const u = items.filter(i => i.status === 'update' && i.type !== 'queue').length;
+        const uq = items.filter(i => i.status === 'update' && i.type === 'queue').length;
         const errs = items.filter(i => i.status === 'error').length;
-        planArea.innerHTML = `<p><strong>${c}件</strong>を新しく作成${u ? `、<strong>${u}件</strong>に新しい版を反映` : ''}します。${errs ? `<span class="fail">${errs}件は前提が足りないため実行しません(補足を確認)。</span>` : ''}</p>${planTable(items, false)}`;
+        planArea.innerHTML = `<p><strong>${c}件</strong>を新しく作成${u ? `、<strong>${u}件</strong>に新しい版を反映` : ''}${uq ? `、<strong>${uq}件</strong>のキューの設定を更新` : ''}します。${errs ? `<span class="fail">${errs}件は前提が足りないため実行しません(補足を確認)。</span>` : ''}</p>${planTable(items, false)}`;
       } catch (e) {
         planArea.innerHTML = `<p class="fail">${escapeHtml(e.message)}</p>`;
       } finally {
@@ -449,12 +477,14 @@ export async function renderProject(container, id, { setTitle }) {
       const items = plan.map(i => ({ ...i }));
       const spec = v.spec;
       const targets = items.filter(i => i.status === 'create' || i.status === 'update');
-      const updates = targets.filter(t => t.status === 'update');
+      const updates = targets.filter(t => t.status === 'update' && t.type !== 'dataTable' && t.type !== 'queue');
+      const queueUpdates = targets.filter(t => t.status === 'update' && t.type === 'queue');
       const ok = await confirmDialog({
         title: `Genesys Cloudに${targets.length}件を構築します`,
         bodyHtml: `<p>接続先: <strong>${escapeHtml(gc.region)}</strong> / 設計書 v${v.version}</p>
-          <ul class="confirm-list">${targets.map(t => `<li>${t.status === 'update' ? '<strong>[新しい版]</strong> ' : ''}${escapeHtml(TYPE_LABEL[t.type])}「${escapeHtml(t.name)}」</li>`).join('')}</ul>
+          <ul class="confirm-list">${targets.map(t => `<li>${t.status === 'update' ? (t.type === 'dataTable' ? '<strong>[行を追加]</strong> ' : t.type === 'queue' ? '<strong>[設定を更新]</strong> ' : '<strong>[新しい版]</strong> ') : ''}${escapeHtml(TYPE_LABEL[t.type])}「${escapeHtml(t.name)}」</li>`).join('')}</ul>
           ${updates.length ? `<p class="note warn">「新しい版」の${updates.length}件は、このアプリが前に作ったものを設計書どおりに更新します(フロー・AVAは過去の版が残り、Genesys Cloudの画面で戻せます)。電話番号の割り当てを変えると、すぐに着信の流れが変わります。</p>` : ''}
+          ${queueUpdates.length ? `<p class="note warn">「設定を更新」の${queueUpdates.length}件は、このアプリが作ったキューの応答目標・呼び出し時間・後処理・言語だけを設計書どおりに変えます(他の設定は変えません。元に戻す版はありません)。</p>` : ''}
           <p class="muted small">他で作られた設定は変更しません。作成したものはこのアプリからは削除できません(Genesys Cloudの管理画面で削除します)。</p>`,
         okLabel: `${targets.length}件を構築する`,
         requireText: targets.length >= 20 ? String(targets.length) : ''
@@ -574,7 +604,7 @@ export async function renderProject(container, id, { setTitle }) {
         ask(testCaseSystem(), [{ role: 'user', content: `今日は${new Date().toISOString().slice(0, 10)}です。次の設計書のテストシナリオを作ってください。\n\`\`\`json\n${JSON.stringify(v.spec, null, 2)}\n\`\`\`` }]));
       if (!reply || !alive) return;
       try {
-        const list = extractJson(reply)?.cases;
+        const list = extractJson(reply, 'テストシナリオ')?.cases;
         if (!Array.isArray(list) || !list.length) throw new Error('AIの返答にシナリオが含まれていませんでした。もう一度お試しください。');
         project.testCases = list.map(x => ({
           id: newId('tc'), title: String(x.title || ''), date: String(x.date || ''), time: String(x.time || ''),
@@ -616,7 +646,7 @@ export async function renderProject(container, id, { setTitle }) {
             <p class="small muted">AIがお客様役になってシナリオごとに会話し、期待どおりかを採点します(genesys-ava-skills の評価の考え方)。</p>
             ${sc.length ? `<table class="table"><thead><tr><th>シナリオ</th><th>判定</th></tr></thead><tbody>${sc.map(x => `<tr><td><details><summary>${escapeHtml(x.title)}</summary>
               <p class="small muted">期待: ${escapeHtml(x.expected)}</p>${(x.transcript || []).map(m => `<p class="small"><strong>${m.who === 'user' ? 'お客様' : 'AVA'}:</strong> ${escapeHtml(m.text)}</p>`).join('')}</details></td>
-              <td class="small ${x.pass === true ? 'success' : x.pass === false ? 'fail' : 'muted'}">${x.pass === true ? '✓ 合格' : x.pass === false ? '✕ 不合格' : '未実施'}<br>${escapeHtml(x.reason || '')}</td></tr>`).join('')}</tbody></table>` : ''}
+              <td class="small ${x.pass === true ? 'success' : x.pass === false ? 'fail' : 'muted'}">${x.pass === true ? '✓ 合格' : x.pass === false ? '✕ 不合格' : x.reason ? '未判定' : '未実施'}<br>${escapeHtml(x.reason || '')}</td></tr>`).join('')}</tbody></table>` : ''}
             <div class="bulk-run">
               <button type="button" class="btn btn-ghost" data-gen>シナリオを作成${sc.length ? '(置き換え)' : ''}</button>
               <button type="button" class="btn btn-primary" data-run>自動テストを実行</button>
@@ -674,7 +704,13 @@ export async function renderProject(container, id, { setTitle }) {
       genBtn.addEventListener('click', async () => {
         const reply = await withAi(genBtn, 'シナリオを作成中…', () => ask(avaScenarioSystem(), [{ role: 'user', content: `次のAVAのテストシナリオを5件前後作ってください。\n\`\`\`json\n${JSON.stringify(specAva, null, 2)}\n\`\`\`` }]));
         if (!reply || !alive) return;
-        const list = extractJson(reply)?.scenarios;
+        let list;
+        try {
+          list = extractJson(reply, 'AVAのテストシナリオ')?.scenarios;
+        } catch (e) {
+          toast(e.message, 'error');
+          return;
+        }
         if (!Array.isArray(list) || !list.length) { toast('AIの返答にシナリオが含まれていませんでした。もう一度お試しください。', 'error'); return; }
         project.avaTests[a.name] = { version: a.version, scenarios: list.map(x => ({ title: String(x.title || ''), persona: String(x.persona || ''), goal: String(x.goal || ''), expected: String(x.expected || ''), pass: null })) };
         await save();
@@ -697,8 +733,14 @@ export async function renderProject(container, id, { setTitle }) {
               const r = await ses.turn(said);
               transcript.push({ who: 'ava', text: r.text + (ses.ended ? `(会話終了: ${r.reason || r.next})` : '') });
             }
-            const verdict = extractJson(await ask(avaJudgeSystem(), [{ role: 'user', content: `# シナリオ\n${JSON.stringify(sc)}\n\n# 会話記録\n${transcript.map(m => `${m.who === 'user' ? 'お客様' : 'AVA'}: ${m.text}`).join('\n')}` }]));
-            Object.assign(sc, { transcript, pass: verdict?.pass === true, reason: String(verdict?.reason || '') });
+            const judged = await ask(avaJudgeSystem(), [{ role: 'user', content: `# シナリオ\n${JSON.stringify({ title: sc.title, persona: sc.persona, goal: sc.goal, expected: sc.expected })}\n\n# 会話記録\n${transcript.map(m => `${m.who === 'user' ? 'お客様' : 'AVA'}: ${m.text}`).join('\n')}` }]);
+            let verdict = null;
+            try { verdict = extractJson(judged, '採点結果'); } catch { /* 採点だけ読めなかった: このシナリオは未判定のまま、残りを続ける */ }
+            if (typeof verdict?.pass !== 'boolean') {
+              Object.assign(sc, { transcript, pass: null, reason: 'AIの採点結果を読み取れませんでした。もう一度「自動テストを実行」を押してください。' });
+            } else {
+              Object.assign(sc, { transcript, pass: verdict.pass, reason: String(verdict.reason || '') });
+            }
             await save();
           }
         });
@@ -733,7 +775,8 @@ export async function renderProject(container, id, { setTitle }) {
   function verifyHtml(vr) {
     const ok = vr.results.filter(r => r.ok === true).length;
     const ng = vr.results.filter(r => r.ok === false).length;
-    return `<p class="small">${formatDateTime(vr.at)} の検証: <span class="success">一致 ${ok}</span> / <span class="fail">不一致 ${ng}</span></p>
+    const out = vr.results.filter(r => r.ok == null && r.type !== 'manual').length;
+    return `<p class="small">${formatDateTime(vr.at)} の検証: <span class="success">一致 ${ok}</span> / <span class="fail">不一致 ${ng}</span>${out ? ` / <span class="muted">対象外 ${out}(他で作られた設定)</span>` : ''}</p>
       <table class="table"><thead><tr><th>種類</th><th>名前</th><th>結果</th></tr></thead><tbody>
       ${vr.results.map(r => `<tr><td>${escapeHtml(TYPE_LABEL[r.type])}</td><td>${escapeHtml(r.name)}</td><td class="small ${r.ok === true ? 'success' : r.ok === false ? 'fail' : 'muted'}">${r.ok === true ? '✓ ' : r.ok === false ? '✕ ' : ''}${escapeHtml(r.detail)}</td></tr>`).join('')}
       </tbody></table>`;
@@ -772,7 +815,7 @@ export async function renderProject(container, id, { setTitle }) {
       const payload = {
         spec: v.spec,
         lint: issues,
-        build: b ? b.items.map(i => ({ type: i.type, name: i.name, result: i.result, error: i.error })) : null,
+        build: b ? b.items.map(i => ({ type: i.type, name: i.name, result: i.result, error: i.error, note: i.note })) : null,
         verify: project.lastVerify?.results || null,
         tests: cases.map(c => ({ title: c.title, expected: c.expected, status: c.status, memo: c.memo })),
         avaTests: Object.entries(project.avaTests || {}).map(([name, t]) => ({ name, version: t.version, results: t.scenarios.map(x => ({ title: x.title, pass: x.pass, reason: x.reason })) })),

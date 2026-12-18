@@ -5,7 +5,7 @@ import { isBusy, setBusy, navigate, hooks } from './js/core/appState.js';
 import { listProjects, loadSettings } from './js/core/store.js';
 import { configuredProviders, PROVIDERS } from './js/core/ai.js';
 import { escapeHtml, confirmDialog, toast } from './js/core/ui.js';
-import { initSync, onSyncChange, getSyncState, resumeFolderAccess, flush, MODES } from './js/core/sync.js';
+import { initSync, onSyncChange, getSyncState, resumeFolderAccess, flush, acknowledgeSync, MODES } from './js/core/sync.js';
 import { renderHome, openNewProjectDialog } from './js/views/home.js';
 import { renderProject } from './js/views/project.js';
 import { renderSettings, openConnectDialog } from './js/views/settings.js';
@@ -82,17 +82,22 @@ function refreshChrome() {
 
 function refreshSyncPill(st = getSyncState()) {
   const pill = document.getElementById('syncPill');
-  const mark = { ok: ' ✓', pending: ' …', saving: ' …', error: ' ⚠', needsPermission: ' ⚠' }[st.status] || '';
+  const mark = { ok: ' ✓', pending: ' …', saving: ' …', error: ' ⚠', needsPermission: ' ⚠', conflict: ' ⚠' }[st.status] || '';
   pill.textContent = `保存: ${MODES[st.mode].label}${st.mode === 'browser' ? '' : mark}`;
   pill.title = st.message || 'データの保存先(設定画面で変更できます)';
   pill.classList.toggle('pill-ok', st.status === 'ok');
-  pill.classList.toggle('pill-warn', st.status === 'error' || st.status === 'needsPermission');
+  pill.classList.toggle('pill-warn', st.status === 'error' || st.status === 'needsPermission' || st.status === 'conflict');
+  if (st.status === 'conflict' && st.message !== lastConflictToast) { lastConflictToast = st.message; toast(st.message, 'error'); }
 }
+let lastConflictToast = '';
 
 async function onSyncPill() {
   const st = getSyncState();
   try {
-    if (st.status === 'needsPermission') {
+    if (st.status === 'conflict') {
+      toast(st.message);
+      acknowledgeSync();
+    } else if (st.status === 'needsPermission') {
       const r = await resumeFolderAccess();
       toast(r.pulled ? `保存先から${r.pulled}件を取り込みました` : '保存先へのアクセスを再開しました', 'success');
       await refreshNav();
