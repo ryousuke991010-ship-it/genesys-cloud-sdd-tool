@@ -14,6 +14,7 @@ export const SPEC_SCHEMA_TEXT = `{
   "hours": [ { "name": "平日営業", "days": ["MO","TU","WE","TH","FR"], "open": "09:00", "close": "18:00" } ],
   "holidays": [ { "name": "年末休業", "date": "2026-12-31" } ],
   "skills": ["ACDスキル名"],
+  "languages": ["言語スキル名(例: 日本語・英語)"],
   "wrapupCodes": ["後処理コード名"],
   "queues": [ { "name": "キュー名", "description": "役割", "skills": ["このキューで必要なスキル名"],
                 "serviceLevel": { "percent": 80, "seconds": 20 }, "alertingSeconds": 8, "language": "ja-JP",
@@ -26,7 +27,7 @@ export const SPEC_SCHEMA_TEXT = `{
     "holidayMessage": "休業日アナウンス"
   },
   "callRouting": { "numbers": ["+81312345678"] },
-  "agents": [ { "email": "既存ユーザーのメールアドレス", "skills": [ { "name": "スキル名", "proficiency": 3 } ], "queues": ["所属させるキュー名"] } ],
+  "agents": [ { "email": "既存ユーザーのメールアドレス", "skills": [ { "name": "スキル名", "proficiency": 3 } ], "languages": [ { "name": "言語スキル名", "proficiency": 5 } ], "queues": ["所属させるキュー名"] } ],
   "dataTables": [ { "name": "表の名前", "description": "用途", "key": "キー列の名前", "columns": [ { "name": "列名", "type": "string|integer|number|boolean" } ], "rows": [ { "key": "キーの値", "列名": "値" } ] } ],
   "botFlows": [ { "name": "ボットフロー名", "question": "最初の問いかけ", "noMatch": "聞き取れなかった時の言い直し依頼", "intents": [ { "name": "意図名", "utterances": ["お客様が言いそうな言い方(3つ以上)"] } ] } ],
   "ava": [ {
@@ -48,7 +49,7 @@ export function emptySpec(name = '') {
   return {
     business: { name, summary: '' },
     timeZone: 'Asia/Tokyo',
-    hours: [], holidays: [], skills: [], wrapupCodes: [], queues: [],
+    hours: [], holidays: [], skills: [], languages: [], wrapupCodes: [], queues: [],
     ivr: { greeting: '', menu: [], noInput: null, afterHoursMessage: '', holidayMessage: '' },
     callRouting: { numbers: [] }, agents: [], dataTables: [], botFlows: [], ava: [],
     openQuestions: []
@@ -119,7 +120,7 @@ export function hasSpecContent(spec) {
   // 決まっていないことは空のまま openQuestions に書く指示なので、未定事項だけの設計書も中身ありとする
   return Boolean(spec.business.name || spec.business.summary || spec.ivr.greeting || spec.ivr.menu.length
     || spec.ivr.afterHoursMessage || spec.ivr.holidayMessage || spec.ivr.noInput
-    || ['hours', 'holidays', 'skills', 'wrapupCodes', 'queues', 'agents', 'dataTables', 'botFlows', 'ava', 'openQuestions'].some(k => spec[k].length)
+    || ['hours', 'holidays', 'skills', 'languages', 'wrapupCodes', 'queues', 'agents', 'dataTables', 'botFlows', 'ava', 'openQuestions'].some(k => spec[k].length)
     || spec.callRouting.numbers.length);
 }
 
@@ -139,6 +140,7 @@ export function normalizeSpec(raw) {
     })),
     holidays: (Array.isArray(s.holidays) ? s.holidays : []).map(h => ({ name: str(h?.name), date: str(h?.date) })),
     skills: strList(s.skills),
+    languages: strList(s.languages),
     wrapupCodes: strList(s.wrapupCodes),
     queues: (Array.isArray(s.queues) ? s.queues : []).map(q => ({
       name: str(q?.name), description: str(q?.description), skills: strList(q?.skills),
@@ -157,6 +159,7 @@ export function normalizeSpec(raw) {
     agents: arr(s.agents).map(a => ({
       email: str(a?.email).toLowerCase(),
       skills: arr(a?.skills).map(x => (typeof x === 'string' ? { name: str(x), proficiency: 3 } : { name: str(x?.name), proficiency: Number(x?.proficiency ?? 3) })).filter(x => x.name),
+      languages: arr(a?.languages).map(x => (typeof x === 'string' ? { name: str(x), proficiency: 5 } : { name: str(x?.name), proficiency: Number(x?.proficiency ?? 5) })).filter(x => x.name),
       queues: strList(a?.queues)
     })).filter(a => a.email),
     dataTables: arr(s.dataTables).map(t => ({
@@ -210,6 +213,7 @@ export function lintSpec(spec) {
   dupe(spec.hours.map(h => h.name).filter(Boolean), '営業時間');
   dupe(spec.holidays.map(h => h.name).filter(Boolean), '休業日');
   dupe(spec.queues.map(q => q.name), 'キュー');
+  dupe(spec.languages || [], '言語スキル');
   spec.queues.forEach(q => {
     const sl = q.serviceLevel;
     if (sl && !(sl.percent >= 1 && sl.percent <= 100)) add('error', `キュー「${q.name}」の応答目標の割合は1〜100(%)で指定してください。`);
@@ -268,6 +272,11 @@ export function lintSpec(spec) {
     a.skills.forEach(k => {
       if (!(k.proficiency >= 0 && k.proficiency <= 5)) add('error', `${a.email} のスキル「${k.name}」の習熟度は0〜5で指定してください。`);
       if (!skillNames.has(k.name)) add('warn', `${a.email} に付けるスキル「${k.name}」は設計のスキル一覧にありません(組織に既にある場合だけ付与できます)。`);
+    });
+    const languageNames = new Set(spec.languages || []);
+    (a.languages || []).forEach(k => {
+      if (!(k.proficiency >= 0 && k.proficiency <= 5)) add('error', `${a.email} の言語スキル「${k.name}」の習熟度は0〜5で指定してください。`);
+      if (!languageNames.has(k.name)) add('warn', `${a.email} に付ける言語スキル「${k.name}」は設計の言語スキル一覧にありません(組織に既にある場合だけ付与できます)。`);
     });
     a.queues.forEach(q => { if (!queueNames.has(q)) add('warn', `${a.email} を入れるキュー「${q}」は設計にありません(組織に既にある場合だけ追加できます)。`); });
   });
@@ -391,6 +400,7 @@ export function diffSpecs(before, after) {
   cmp('営業時間', before?.hours, after.hours);
   cmp('休業日', before?.holidays, after.holidays);
   cmp('スキル', before?.skills, after.skills);
+  cmp('言語スキル', before?.languages, after.languages);
   cmp('後処理コード', before?.wrapupCodes, after.wrapupCodes);
   cmp('キュー', before?.queues, after.queues);
   cmp('電話番号', before?.callRouting?.numbers, after.callRouting.numbers);

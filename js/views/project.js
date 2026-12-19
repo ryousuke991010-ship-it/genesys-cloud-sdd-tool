@@ -22,6 +22,9 @@ export async function renderProject(container, id, { setTitle }) {
     return undefined;
   }
   setTitle(project.name);
+  // 以前の版のアプリで保存した設計書は、後から足した項目(言語スキル等)を持たない。読み込み時に今の形にそろえる(画面・検査・構築が項目の欠けで止まらないように)
+  (project.specVersions || []).forEach(v => { if (v?.spec) v.spec = normalizeSpec(v.spec); });
+  if (project.draftSpec?.spec) project.draftSpec.spec = normalizeSpec(project.draftSpec.spec);
   let alive = true;
   const save = async () => { project = await saveProject(project); };
   const latest = () => project.specVersions[project.specVersions.length - 1] || null;
@@ -213,6 +216,7 @@ export async function renderProject(container, id, { setTitle }) {
         <div class="spec-block"><h4>休業日</h4>${spec.holidays.length ? `<ul class="plain">${spec.holidays.map(h => `<li>${escapeHtml(h.date)} ${escapeHtml(h.name)}</li>`).join('')}</ul>` : '<span class="muted">未設定</span>'}</div>
         <div class="spec-block"><h4>キュー</h4>${spec.queues.length ? `<ul class="plain">${spec.queues.map(q => `<li><strong>${escapeHtml(q.name)}</strong> <span class="muted">${escapeHtml(q.description)}</span>${q.skills.length ? `<div>${list(q.skills)}</div>` : ''}${q.serviceLevel || q.acw || q.alertingSeconds != null || q.language ? `<div class="small muted">${[q.language ? `言語 ${escapeHtml(q.language)}` : '', q.serviceLevel ? `応答目標 ${escapeHtml(String(q.serviceLevel.percent))}%を${escapeHtml(String(q.serviceLevel.seconds))}秒以内` : '', q.alertingSeconds != null ? `呼び出し ${escapeHtml(String(q.alertingSeconds))}秒` : '', q.acw ? `後処理 ${escapeHtml(ACW_LABEL[q.acw.mode] || q.acw.mode)}${q.acw.timeoutSeconds != null ? `(${escapeHtml(String(q.acw.timeoutSeconds))}秒)` : ''}` : ''].filter(Boolean).join(' / ')}</div>` : ''}</li>`).join('')}</ul>` : '<span class="muted">未設定</span>'}</div>
         <div class="spec-block"><h4>ACDスキル</h4>${list(spec.skills)}</div>
+        ${spec.languages?.length ? `<div class="spec-block"><h4>言語スキル</h4>${list(spec.languages)}</div>` : ''}
         <div class="spec-block"><h4>後処理コード</h4>${list(spec.wrapupCodes)}</div>
         <div class="spec-block spec-wide"><h4>着信フロー(IVR)</h4>
           <div class="ivr">
@@ -227,7 +231,7 @@ export async function renderProject(container, id, { setTitle }) {
           </div>
         </div>
         ${spec.callRouting.numbers.length ? `<div class="spec-block"><h4>電話番号</h4>${list(spec.callRouting.numbers)}</div>` : ''}
-        ${spec.agents.length ? `<div class="spec-block"><h4>エージェント割り当て</h4><ul class="plain">${spec.agents.map(a => `<li><strong>${escapeHtml(a.email)}</strong><div>${a.skills.map(k => `<span class="tag">${escapeHtml(k.name)} ${escapeHtml(String(k.proficiency))}</span>`).join('')}${a.queues.map(q => `<span class="tag tag-add">${escapeHtml(q)}</span>`).join('')}</div></li>`).join('')}</ul></div>` : ''}
+        ${spec.agents.length ? `<div class="spec-block"><h4>エージェント割り当て</h4><ul class="plain">${spec.agents.map(a => `<li><strong>${escapeHtml(a.email)}</strong><div>${a.skills.map(k => `<span class="tag">${escapeHtml(k.name)} ${escapeHtml(String(k.proficiency))}</span>`).join('')}${(a.languages || []).map(k => `<span class="tag">言語: ${escapeHtml(k.name)} ${escapeHtml(String(k.proficiency))}</span>`).join('')}${a.queues.map(q => `<span class="tag tag-add">${escapeHtml(q)}</span>`).join('')}</div></li>`).join('')}</ul></div>` : ''}
         ${spec.dataTables.length ? `<div class="spec-block"><h4>データテーブル</h4><ul class="plain">${spec.dataTables.map(t => `<li><strong>${escapeHtml(t.name)}</strong> <span class="muted small">キー「${escapeHtml(t.key)}」+ ${t.columns.map(c => escapeHtml(c.name)).join('・') || '列なし'} / ${t.rows.length}行</span></li>`).join('')}</ul></div>` : ''}
         ${spec.botFlows.length ? `<div class="spec-block"><h4>ボットフロー</h4><ul class="plain">${spec.botFlows.map(b => `<li><strong>${escapeHtml(b.name)}</strong> <span class="muted small">「${escapeHtml(b.question)}」</span><div>${b.intents.map(i => `<span class="tag" title="${escapeHtml(i.utterances.join(' / '))}">${escapeHtml(i.name)}(${i.utterances.length})</span>`).join('')}</div></li>`).join('')}</ul></div>` : ''}
         ${spec.ava.map(a => `<div class="spec-block spec-wide"><h4>✨ AVA「${escapeHtml(a.name)}」</h4>

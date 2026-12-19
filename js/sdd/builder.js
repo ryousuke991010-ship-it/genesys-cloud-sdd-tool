@@ -17,6 +17,7 @@ import { avaDefinition, findAva, validateDefinition, createAndPublishVersion, ge
 
 const P = {
   skill: '/api/v2/routing/skills',
+  language: '/api/v2/routing/languages',
   wrapup: '/api/v2/routing/wrapupcodes',
   queue: '/api/v2/routing/queues',
   schedule: '/api/v2/architect/schedules',
@@ -32,6 +33,7 @@ export const TYPE_LABEL = {
   schedule: 'スケジュール', scheduleGroup: 'スケジュールグループ',
   dataTable: 'データテーブル', flow: '着信フロー', botFlow: 'ボットフロー',
   ivr: 'コールルーティング(電話番号)', agentSkill: 'スキル付与', queueMember: 'キューへの所属',
+  language: 'ACD言語スキル', agentLanguage: '言語スキル付与',
   ava: 'AVA(AIエージェント)', manual: '手作業'
 };
 
@@ -120,6 +122,11 @@ async function userQueueIds(userId) {
   return new Set([...a, ...b].map(q => q.id));
 }
 
+/** ユーザーに付与済みの言語スキル(公開API仕様 GET /api/v2/users/{userId}/routinglanguages: UserLanguageEntityListing) */
+async function userLanguageIds(userId) {
+  return new Set((await listAll(`/api/v2/users/${encodeURIComponent(userId)}/routinglanguages`)).map(s => s.id));
+}
+
 async function userSkillIds(userId) {
   return new Set((await listAll(`/api/v2/users/${encodeURIComponent(userId)}/routingskills`)).map(s => s.id));
 }
@@ -138,6 +145,7 @@ export async function buildPlan(spec, onProgress = () => {}, knownIds = new Set(
   const items = [];
   const push = it => items.push({ status: 'pending', ...it });
   spec.skills.forEach(n => push({ type: 'skill', name: n, payload: { name: n } }));
+  (spec.languages || []).forEach(n => push({ type: 'language', name: n, payload: { name: n } })); // POST /api/v2/routing/languages(Language: name)
   spec.wrapupCodes.forEach(n => push({ type: 'wrapup', name: n, payload: { name: n } }));
   spec.queues.forEach(q => push({ type: 'queue', name: q.name, payload: queuePayload(q), detailed: Boolean(q.serviceLevel || q.acw || q.alertingSeconds != null || q.language) }));
   spec.hours.forEach(h => {
@@ -155,6 +163,7 @@ export async function buildPlan(spec, onProgress = () => {}, knownIds = new Set(
   if (spec.callRouting.numbers.length) push({ type: 'ivr', name: callRoutingName(spec), numbers: spec.callRouting.numbers });
   spec.agents.forEach(a => {
     a.skills.forEach(k => push({ type: 'agentSkill', name: `${a.email} ← ${k.name}(${k.proficiency})`, email: a.email, skill: k.name, proficiency: k.proficiency }));
+    (a.languages || []).forEach(k => push({ type: 'agentLanguage', name: `${a.email} ← ${k.name}(${k.proficiency})`, email: a.email, language: k.name, proficiency: k.proficiency }));
     a.queues.forEach(q => push({ type: 'queueMember', name: `${a.email} → ${q}`, email: a.email, queue: q }));
   });
   spec.ava.forEach(a => push({ type: 'ava', name: a.name, definition: avaDefinition(a), language: a.language }));
@@ -210,17 +219,19 @@ async function planItem(it, { knownIds, planned, userOf }) {
       return;
     }
     case 'agentSkill':
+    case 'agentLanguage':
     case 'queueMember': {
       const user = await userOf(it.email);
       if (!user) { it.status = 'error'; it.error = 'このメールアドレスのユーザーが組織にいません(ユーザーの登録はGenesys Cloudの管理画面で行ってください)。'; return; }
       it.userId = user.id;
       it.userName = user.name;
-      const kind = it.type === 'agentSkill' ? 'skill' : 'queue';
-      const target = it.type === 'agentSkill' ? it.skill : it.queue;
+      const kind = { agentSkill: 'skill', agentLanguage: 'language', queueMember: 'queue' }[it.type];
+      const target = { agentSkill: it.skill, agentLanguage: it.language, queueMember: it.queue }[it.type];
       const found = await findByName(P[kind], target);
       if (!found && !planned(kind).has(target)) { it.status = 'error'; it.error = `${TYPE_LABEL[kind]}「${target}」が組織にも設計にもありません。`; return; }
       if (found) {
-        const has = it.type === 'agentSkill' ? (await userSkillIds(user.id)).has(found.id) : (await userQueueIds(user.id)).has(found.id);
+        const owned = it.type === 'agentSkill' ? userSkillIds : it.type === 'agentLanguage' ? userLanguageIds : userQueueIds;
+        const has = (await owned(user.id)).has(found.id);
         if (has) { it.status = 'exists'; it.note = '付与済み'; it.targetId = found.id; it.id = user.id; return; } // 検証で付与済みを確かめられるよう、対象を覚えておく
       }
       it.status = 'create';
@@ -411,6 +422,15 @@ async function executeItem(spec, it, items, onProgress) {
       it.id = it.userId;
       return;
     }
+    case 'agentLanguage': {
+      const languageId = idOf('language', x => x.name === it.language) || (await findByName(P.language, it.language))?.id;
+      if (!languageId) throw new Error(`言語スキル「${it.language}」が見つかりません。`);
+      it.targetId = languageId;
+      // 公開API仕様 POST /api/v2/users/{userId}/routinglanguages(UserRoutingLanguagePost: id, proficiency)
+      await gcWrite('POST', `/api/v2/users/${encodeURIComponent(it.userId)}/routinglanguages`, { id: languageId, proficiency: it.proficiency });
+      it.id = it.userId;
+      return;
+    }
     case 'queueMember': {
       const queueId = idOf('queue', x => x.name === it.queue) || (await findByName(P.queue, it.queue))?.id;
       if (!queueId) throw new Error(`キュー「${it.queue}」が見つかりません。`);
@@ -487,6 +507,10 @@ async function verifyItem(spec, it, items) {
   switch (it.type) {
     case 'agentSkill': {
       if (!(await userSkillIds(it.userId)).has(it.targetId || (await findByName(P.skill, it.skill))?.id)) diffs.push('スキルが付与されていません');
+      return diffs;
+    }
+    case 'agentLanguage': {
+      if (!(await userLanguageIds(it.userId)).has(it.targetId || (await findByName(P.language, it.language))?.id)) diffs.push('言語スキルが付与されていません');
       return diffs;
     }
     case 'queueMember': {

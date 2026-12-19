@@ -56,13 +56,13 @@ async function seedConnected(page, url, { gc = true } = {}) {
  */
 async function mockGenesys(page) {
   const store = {
-    skills: [], wrapupcodes: [], queues: [], schedules: [], schedulegroups: [], ivrs: [], datatables: [], flows: [], virtualagents: [],
-    dids: [], users: [], userSkills: {}, userQueues: {}, rows: {}, versions: {}, uploads: [], writes: [], sessions: []
+    skills: [], languages: [], wrapupcodes: [], queues: [], schedules: [], schedulegroups: [], ivrs: [], datatables: [], flows: [], virtualagents: [],
+    dids: [], users: [], userSkills: {}, userLanguages: {}, userQueues: {}, rows: {}, versions: {}, uploads: [], writes: [], sessions: []
   };
   let seq = 0;
   const nid = p => `${p}-${++seq}`;
   const COLL = {
-    'routing/skills': 'skills', 'routing/wrapupcodes': 'wrapupcodes', 'routing/queues': 'queues',
+    'routing/skills': 'skills', 'routing/languages': 'languages', 'routing/wrapupcodes': 'wrapupcodes', 'routing/queues': 'queues',
     'architect/schedules': 'schedules', 'architect/schedulegroups': 'schedulegroups', 'architect/ivrs': 'ivrs',
     'flows/datatables': 'datatables', flows: 'flows', 'agentic/virtualagents': 'virtualagents'
   };
@@ -101,6 +101,12 @@ async function mockGenesys(page) {
     m = path.match(/^users\/([^/]+)\/routingskills$/);
     if (m) {
       const list = store.userSkills[m[1]] = store.userSkills[m[1]] || [];
+      if (method === 'POST') { list.push({ id: body.id, proficiency: body.proficiency }); return json(body); }
+      return json({ entities: list, pageCount: 1 });
+    }
+    m = path.match(/^users\/([^/]+)\/routinglanguages$/);
+    if (m) {
+      const list = store.userLanguages[m[1]] = store.userLanguages[m[1]] || [];
       if (method === 'POST') { list.push({ id: body.id, proficiency: body.proficiency }); return json(body); }
       return json({ entities: list, pageCount: 1 });
     }
