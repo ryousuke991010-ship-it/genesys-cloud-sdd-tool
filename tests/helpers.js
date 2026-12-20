@@ -120,7 +120,8 @@ async function mockGenesys(page) {
     if (m) {
       const rows = store.rows[m[1]] = store.rows[m[1]] || [];
       if (method === 'POST') { rows.push(body); return json(body); }
-      return json({ entities: rows, pageCount: 1 });
+      // showbrief=true はキーだけを返す(公開API仕様の説明どおり)
+      return json({ entities: u.searchParams.get('showbrief') === 'true' ? rows.map(r => ({ key: r.key })) : rows, pageCount: 1 });
     }
     // --- AVA ---
     m = path.match(/^agentic\/virtualagents\/([^/]+)\/versions(?:\/([^/]+))?(?:\/jobs(?:\/([^/]+))?)?$/);

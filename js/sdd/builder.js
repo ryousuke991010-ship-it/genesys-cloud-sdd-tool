@@ -255,13 +255,20 @@ async function planItem(it, { knownIds, planned, userOf }) {
       it.status = 'exists';
       if (!isManaged(found, knownIds)) { it.foreign = true; it.note = 'このアプリ以外で作られた同名のデータテーブルのため、変更しません。'; return; }
       // このアプリが作った表で、前回の構築で登録しきれなかった行があれば、その行だけを追加する(既存の行は変更・削除しない)
-      const keys = await tableRowKeys(found.id);
+      const [schema, orgRows] = await Promise.all([gcGet(`${P.dataTable}/${encodeURIComponent(found.id)}?expand=schema`), tableRows(found.id)]);
+      const keys = new Set(orgRows.map(r => String(r.key)));
       const missing = it.rows.filter(r => !keys.has(r.key));
+      const notes = [];
       if (missing.length) {
         it.status = 'update';
         it.addRows = missing;
-        it.note = `設計書の行のうち${missing.length}件が未登録のため、その行だけを追加します(既存の行は変更しません)。`;
-      } else if (knownIds.has(found.id)) it.note = '前回までの構築で作成済み';
+        notes.push(`設計書の行のうち${missing.length}件が未登録のため、その行だけを追加します(既存の行は変更しません)。`);
+      } else if (knownIds.has(found.id)) notes.push('前回までの構築で作成済み');
+      // 設計書で既存の行の値・列を変えた場合は、変更しない方針のまま違いを知らせる(管理画面で直してもらう)
+      const d = compareTable(it, schema?.schema?.properties || {}, orgRows);
+      const info = [...d.columns, ...d.values, ...d.extra];
+      if (info.length) notes.push(`組織の表と設計書の違い: ${info.join(' / ')}。既存の列・行は変更しないため、必要ならGenesys Cloudの管理画面で直してください。`);
+      if (notes.length) it.note = notes.join(' ');
       return;
     }
     default: {
@@ -283,9 +290,45 @@ async function planItem(it, { knownIds, planned, userOf }) {
   }
 }
 
-/** データテーブルに登録済みの行のキー(全ページ) */
-async function tableRowKeys(tableId) {
-  return new Set((await listAll(`${P.dataTable}/${encodeURIComponent(tableId)}/rows?showbrief=true`, { maxPages: 100, strict: true })).map(r => String(r.key)));
+/** データテーブルの行を値つきで全ページ読む(公開API仕様 GET /api/v2/flows/datatables/{datatableId}/rows?showbrief=false: 行はキー→値の組) */
+async function tableRows(tableId) {
+  return listAll(`${P.dataTable}/${encodeURIComponent(tableId)}/rows?showbrief=false`, { maxPages: 100, strict: true });
+}
+
+/** 列の型に合わせて値をそろえる(登録時の rowPayload と同じ考え方。未設定は空文字・false とみなす) */
+function normCell(type, v) {
+  if (type === 'boolean') return v === true || v === 'true' || v === 1 || v === '1';
+  if (type === 'integer' || type === 'number') { const n = v === undefined || v === null || v === '' ? NaN : Number(v); return Number.isFinite(n) ? n : null; }
+  return String(v ?? '');
+}
+
+const MAX_KEYS_SHOWN = 5;
+const keyList = keys => keys.slice(0, MAX_KEYS_SHOWN).join('、') + (keys.length > MAX_KEYS_SHOWN ? ` ほか${keys.length - MAX_KEYS_SHOWN}件` : '');
+
+/**
+ * 組織の表と設計書の違い。columns: 列の不足・型違い / values: 同じキーで値が違う行 / extra: 組織にだけある列・行(参考)
+ * 設計書の行に書いた列だけを比べる(書いていない列は比べない)
+ */
+function compareTable(it, props, orgRows) {
+  const want = it.payload.schema.properties;
+  const columns = [], values = [], extra = [];
+  Object.entries(want).forEach(([k, p]) => {
+    if (k === 'key') return;
+    if (!props[k]) columns.push(`列「${k}」が組織にありません`);
+    else if (props[k].type && props[k].type !== p.type) columns.push(`列「${k}」の型が ${props[k].type} です(設計 ${p.type})`);
+  });
+  const extraCols = Object.keys(props).filter(k => k !== 'key' && !want[k]);
+  if (extraCols.length) extra.push(`組織にだけある列「${extraCols.join('」「')}」`);
+  const byKey = new Map(orgRows.map(r => [String(r.key), r]));
+  const changed = it.rows.filter(r => {
+    const o = byKey.get(r.key);
+    return o && Object.keys(r).some(k => k !== 'key' && want[k] && props[k] && normCell(want[k].type, r[k]) !== normCell(want[k].type, o[k]));
+  }).map(r => r.key);
+  if (changed.length) values.push(`値が設計書と違う行 ${changed.length}件(キー: ${keyList(changed)})`);
+  const specKeys = new Set(it.rows.map(r => r.key));
+  const extraRows = [...byKey.keys()].filter(k => !specKeys.has(k));
+  if (extraRows.length) extra.push(`設計書に無い行 ${extraRows.length}件(キー: ${keyList(extraRows)})`);
+  return { columns, values, extra };
 }
 
 /**
@@ -551,10 +594,15 @@ async function verifyItem(spec, it, items) {
     case 'dataTable': {
       const t = await get(`${P.dataTable}/${encodeURIComponent(it.id)}?expand=schema`);
       const props = t?.schema?.properties || {};
-      Object.keys(it.payload.schema.properties).forEach(k => { if (!props[k]) diffs.push(`列「${k}」がありません`); });
+      if (!props.key) diffs.push('列「key」がありません');
+      // 他で作られた表は行を読まない(触らない表で、大きな表を全件読むと検証自体が失敗しうる。列だけ参考として比べる)
+      const orgRows = it.rows?.length && !it.foreign ? await tableRows(it.id) : [];
+      // 列の不足・型違いと、同じキーで値が違う行は不一致にする(組織にだけある列・行は設計書に書いていないので比べない)
+      const d = compareTable(it, props, orgRows);
+      diffs.push(...d.columns, ...d.values);
       // 作成・行の追加をした表は、設計書の全行が登録されたかを確かめる(途中で失敗した表も含む)
       if (it.rows?.length && it.result !== 'skipped') {
-        const keys = await tableRowKeys(it.id);
+        const keys = new Set(orgRows.map(r => String(r.key)));
         const missing = it.rows.filter(r => !keys.has(r.key)).length;
         if (missing) diffs.push(`${missing}行が登録されていません`);
       }
