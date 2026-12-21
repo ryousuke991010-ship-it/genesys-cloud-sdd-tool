@@ -530,7 +530,7 @@ export async function executePlan(spec, items, onProgress = () => {}) {
 
 /* ---------- 検証 ---------- */
 
-function compareSchedule(actual, expected) {
+export function compareSchedule(actual, expected) {
   const diffs = [];
   const norm = v => String(v || '').replace(/\.\d+$/, '').replace(/Z$/, '');
   if (norm(actual.start) !== norm(expected.start)) diffs.push(`開始 ${actual.start} ≠ 設計 ${expected.start}`);
