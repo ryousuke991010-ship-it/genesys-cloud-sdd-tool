@@ -7,15 +7,15 @@
 
 export const SKILLS = [
   { id: 'routing', icon: '🧭', label: 'ルーティング', builds: 'ACDスキル・後処理コード・キュー',
-    knowledge: 'キュー名は利用者が画面で見て分かる日本語に。問い合わせの種類ごとにキューを分け、必要なスキルを queues[].skills に書く。後処理コードは応対結果の集計に使う分類にする。' },
+    knowledge: 'キュー名は利用者が画面で見て分かる日本語に。問い合わせの種類ごとにキューを分け、必要なスキルを queues[].skills に書く。後処理コードは応対結果の集計に使う分類にする。応答目標(例: 80%を20秒以内)が決まれば queues[].serviceLevel { percent, seconds } に、後処理(ACW)の方式は queues[].acw { mode, timeoutSeconds }(mode は OPTIONAL / MANDATORY / MANDATORY_TIMEOUT / MANDATORY_FORCED_TIMEOUT / AGENT_REQUESTED。時間で終了する方式は制限秒数も)に書く。エージェントを呼び出し続ける時間(秒)が決まれば queues[].alertingSeconds に、キューの既定の言語は queues[].language に言語コード(例: ja-JP)で書く。決まっていなければ書かない。' },
   { id: 'schedule', icon: '🕘', label: '営業時間', builds: 'スケジュール・スケジュールグループ',
     knowledge: '日をまたぐ営業時間は2つに分ける。祝日・年末年始などの休業日は holidays に日付で書く。' },
   { id: 'callFlow', icon: '📞', label: '着信フロー(IVR)', builds: '着信フロー(営業時間内・時間外・休業日)の作成と公開',
     knowledge: 'メニューの番号は0〜9。各番号の動きは queue(キューへ転送)/ message(案内を読み上げて切断)/ disconnect。冒頭アナウンスは短く、選択肢は4つ程度まで。時間外・休業日のアナウンスも決める。' },
   { id: 'callRouting', icon: '☎️', label: '電話番号の割り当て', builds: '組織に登録済みの電話番号を着信フローへ割り当て',
     knowledge: '番号は +81 から始まる国際形式(E.164)。番号の購入・回線登録は組織の作業なので、登録済みの番号かどうかを確認する。' },
-  { id: 'agents', icon: '🧑‍💼', label: 'エージェント割り当て', builds: '既存ユーザーへのスキル付与・キューへの所属',
-    knowledge: 'ユーザーはメールアドレスで指定する(ユーザー自体の作成は対象外)。スキルの習熟度は0〜5。' },
+  { id: 'agents', icon: '🧑‍💼', label: 'エージェント割り当て', builds: '既存ユーザーへのスキル・言語スキルの付与・キューへの所属',
+    knowledge: 'ユーザーはメールアドレスで指定する(ユーザー自体の作成は対象外)。スキルの習熟度は0〜5。対応できる言語(日本語・英語など)で振り分ける時は、言語スキルを languages に挙げ、agents[].languages に習熟度(0〜5)つきで書く。' },
   { id: 'dataTable', icon: '🗂', label: 'データテーブル', builds: 'データテーブルの作成と初期データの登録',
     knowledge: 'フローから参照する設定値(営業日例外・案内文・振り分け表など)に使う。キー列1つ+列(string/integer/number/boolean)。' },
   { id: 'botFlow', icon: '🤖', label: 'ボットフロー', builds: '意図(インテント)を聞き分けるボットフローの作成と公開',

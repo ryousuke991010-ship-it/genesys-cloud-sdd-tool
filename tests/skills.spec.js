@@ -25,6 +25,8 @@ exports.run = async () => {
   const { page, url, errors, close } = await launch();
   try {
     let specVersion = 1;
+    let brokenScenario = true; // 1回目のシナリオ作成と採点は、壊れた返答を返す
+    let brokenJudge = true;
     const systems = [];
     await page.route('https://api.anthropic.com/v1/messages', async route => {
       const body = JSON.parse(route.request().postData());
@@ -33,10 +35,16 @@ exports.run = async () => {
       if (body.system.includes('設計書の作成')) {
         const s = specVersion === 1 ? SPEC : { ...SPEC, ivr: { ...SPEC.ivr, greeting: 'お電話ありがとうございます(新)' }, ava: [{ ...SPEC.ava[0], instructions: ['短い話し言葉で答える', '最後に他に用件がないか聞く'] }] };
         text = '```json\n' + JSON.stringify(s) + '\n```';
+      } else if (body.system.includes('AVAのテストシナリオ作成') && brokenScenario) {
+        brokenScenario = false;
+        text = 'シナリオです。\n```json\n{"scenarios":[{"title":';
       } else if (body.system.includes('AVAのテストシナリオ作成')) {
         text = '```json\n{"scenarios":[{"title":"登録変更","persona":"会員","goal":"住所を変えたい","expected":"手続きを案内する"}]}\n```';
       } else if (body.system.includes('お客様を演じます')) {
         text = body.messages.length > 1 ? '[END]' : '住所を変えたいです';
+      } else if (body.system.includes('採点者') && brokenJudge) {
+        brokenJudge = false;
+        text = '合格だと思います。';
       } else if (body.system.includes('採点者')) {
         text = '```json\n{"pass":true,"reason":"案内できた"}\n```';
       }
@@ -118,7 +126,14 @@ exports.run = async () => {
     await page.waitForFunction(() => document.querySelectorAll('[data-ava] .msg-assistant').length === 2);
 
     await page.click('[data-ava] [data-gen]');
+    await page.waitForFunction(() => (document.querySelector('#toast')?.textContent || '').includes('AVAのテストシナリオ(JSON)を読み取れませんでした'), null, { timeout: 15000 });
+    assert(!(await page.$('[data-ava] table')), 'シナリオの返答が壊れていれば、シナリオを作らずに案内する');
+    await page.click('[data-ava] [data-gen]');
     await page.waitForSelector('[data-ava] table');
+    await page.click('[data-ava] [data-run]');
+    await page.waitForSelector('text=採点結果を読み取れませんでした', { timeout: 30000 });
+    assert((await page.textContent('[data-ava] table')).includes('未判定'), '採点が読めなかったシナリオは「未判定」と表示');
+    assert((await page.textContent('[data-ava]')).includes('合格 0/1') && await page.$eval('[data-ava] [data-prod]', b => b.disabled), '採点が読めないシナリオは未判定のまま、本番公開できない');
     await page.click('[data-ava] [data-run]');
     await page.waitForSelector('text=合格 1/1', { timeout: 30000 });
     await page.click('[data-ava] [data-prod]');

@@ -37,7 +37,7 @@ exports.run = async () => {
         if (path in files && body.sha !== `sha-${files[path].length}`) return json({ message: 'sha mismatch' }, 409);
         files[path] = unb64(body.content);
         commits.push(body.message);
-        return json({ content: { sha: 'x' } });
+        return json({ content: { sha: `sha-${files[path].length}` } }); // 実際のAPIと同じく、書き込んだファイルのSHAを返す
       }
       if (req.method() === 'DELETE') { delete files[path]; commits.push(body.message); return json({}); }
       return json({}, 405);
@@ -111,8 +111,25 @@ exports.run = async () => {
     await page.waitForSelector('#storageCard');
     await page.evaluate(() => { window.showDirectoryPicker = async () => navigator.storage.getDirectory(); });
     await page.check('[name="storageMode"][value="folder"]');
+    // どの段階で失敗したか分かるよう、フォルダの取得と保存を1段ずつ確かめる
+    const probe = await page.evaluate(async () => {
+      const steps = [];
+      try {
+        const dir = await navigator.storage.getDirectory(); steps.push('getDirectory');
+        await new Promise((res, rej) => { const r = indexedDB.open('probe'); r.onupgradeneeded = () => r.result.createObjectStore('s'); r.onsuccess = () => { const t = r.result.transaction('s', 'readwrite'); t.objectStore('s').put(dir, 'h'); t.oncomplete = res; t.onerror = () => rej(t.error); }; r.onerror = () => rej(r.error); });
+        steps.push('idb-put');
+      } catch (e) { steps.push(`error: ${e.name} ${e.message}`); }
+      return steps.join(' > ');
+    });
+    console.log(`    folder probe: ${probe}`);
+    const step = msg => console.log(`    folder step: ${msg}`);
+    step('click pickFolder');
     await page.click('#pickFolder');
+    step('clicked');
+    await page.waitForSelector('#storageConfig strong');
+    step(`folder label: ${await page.textContent('#storageConfig strong')}`);
     await page.waitForFunction(() => !document.querySelector('#storageApply').disabled);
+    step('apply enabled');
     await page.click('#storageApply');
     await page.click('.modal [data-act="ok"]');
     await page.waitForSelector('text=件を取り込み');
