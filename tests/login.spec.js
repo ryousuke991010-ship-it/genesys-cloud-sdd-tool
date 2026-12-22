@@ -56,7 +56,7 @@ exports.run = async () => {
     await page.click('#gcLogin');
     await page.waitForFunction(() => (document.getElementById('toast')?.textContent || '').includes('unauthorized_client'), null, { timeout: 15000 });
     const toast = await page.textContent('#toast');
-    assert(toast.includes('unauthorized_client') && toast.includes('Code Authorization') && !toast.includes('キャンセル'), `エラーの理由を出す: ${toast}`);
+    assert(toast.includes('unauthorized_client') && toast.includes('PKCE') && !toast.includes('キャンセル'), `エラーの理由を出す: ${toast}`);
 
     // 3. ログイン画面と本体のつながりが切れても、戻り先から受け取って接続できる
     mode = 'severed';

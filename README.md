@@ -63,7 +63,7 @@ AVAは Genesys 公式の [genesys-ava-skills](https://github.com/purecloudlabs/g
 ## 使い始め方
 
 1. このリポジトリを静的ホスティングに置く(ローカルなら `python3 -m http.server 8080`)。
-2. Genesys Cloud 管理者が「管理 → OAuth」で **Code Authorization(PKCE)** のクライアントを作り、Authorized redirect URI にアプリのURLを登録(スコープ例: `routing` `architect` `users` `telephony:readonly` `agentic-virtualagents`。ログインする人のロールにも同じ権限が必要)。
+2. Genesys Cloud 管理者が「管理 → OAuth」で 付与タイプ **PKCE** のクライアントを作り、Authorized redirect URI にアプリのURLを登録(スコープ例: `routing` `architect` `users` `telephony:readonly` `agentic-virtualagents`。ログインする人のロールにも同じ権限が必要)。
 3. アプリの「設定」で、使うAIのAPIキーと、Genesysのリージョン・クライアントIDを入れて接続。
 4. 「＋ 新しい業務プロジェクト」から始める。
 
@@ -73,7 +73,7 @@ AVAは Genesys 公式の [genesys-ava-skills](https://github.com/purecloudlabs/g
 | 表示 | 確認すること |
 |---|---|
 | `invalid_request` / Genesysの画面にリダイレクトURIのエラー | OAuthクライアントの Authorized redirect URI に、設定画面「事前準備」に出ているURIを**1文字も違わず**登録したか(末尾の `/`、`http`/`https`、`index.html` の有無) |
-| `unauthorized_client` | OAuthクライアントの付与タイプが **Code Authorization** か |
+| `unauthorized_client` | OAuthクライアントの付与タイプが **PKCE** か、入力したクライアントIDがそのクライアントのものか、リージョンが組織と合っているか |
 | `access_denied` | ログインしたユーザーの権限・組織の設定 |
 | 「ログインの完了前に閉じられました」 | ログイン用ウィンドウを閉じた、またはGenesysの画面でエラーが出て閉じた。上の表を確認 |
 

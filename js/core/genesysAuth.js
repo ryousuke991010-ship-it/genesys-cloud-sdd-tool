@@ -90,7 +90,7 @@ const SEVERED_WAIT_MS = 5 * 60 * 1000;
 export function describeOAuthError(error, description) {
   const hint = {
     invalid_request: 'リダイレクトURIやクライアントIDの設定を確認してください(設定画面「事前準備」のURIと、Genesysに登録したURIが1文字も違わないこと)。',
-    unauthorized_client: 'OAuthクライアントの付与タイプが「Code Authorization」になっているか確認してください。',
+    unauthorized_client: 'このOAuthクライアントでは、このログイン方法が許可されていません。付与タイプが「PKCE」か、入力したクライアントIDがそのクライアントのものか(別のクライアントのIDを貼っていないか)、リージョンがその組織のものかを確認してください。',
     access_denied: 'ログインが拒否されました。ログインしたユーザーの権限や、組織の設定を確認してください。',
     invalid_scope: 'OAuthクライアントのスコープを確認してください。',
     server_error: 'Genesys Cloud側の一時的な問題の可能性があります。時間をおいて試してください。',
