@@ -11,7 +11,7 @@
 
 
 ### 機能
-- [ ] 既存の組織から始める(続き): IVR・電話番号・キューのスキル条件も読み込む(形の対応を公開API仕様で確かめてから)。営業時間・休業日は読み込み済み
+- [ ] 既存の組織から始める(続き): IVR(音声メニュー)の内容・キューのスキル条件も読み込む(フローの中身・条件の形を確かめてから)。営業時間・休業日・電話番号は読み込み済み
 - [ ] AVA: ナレッジ(Knowledge Setting / Knowledge Base)のツール連携(ava-mcp の kss_public / tesseract_public を根拠にする)
 - [ ] AVA: データアクションのツール連携(入力・出力の型。ava-mcp の data_actions / genesys-ava-skills の sage-api-schema.md を根拠にする)
 - [ ] メッセージ(チャット)・メールの入口フロー(公式Archyサンプル defaultInboundMessageFlow / basic を根拠にする)
@@ -27,6 +27,7 @@
 - [ ] 着信フローからボットフロー/AVAを呼び出すYAML(Architectで作ったフローを書き出して根拠にする)
 
 ## 済み
+- 2026-12-23 既存の組織から始める(続き): 電話番号を、このアプリが作った「業務名_コールルーティング」から読む。そのコールルーティングのスケジュールグループ(業務名_営業時間)から営業時間を読めた時だけ読み、他で作られた同名のもの・読む権限が無い時は読まずに未決事項で知らせる(公開API仕様 GET /api/v2/architect/ivrs?name=)(tests/org-import-schedules.spec.js)
 - 2026-12-22 既存の組織から始める(続き): 営業時間・休業日を、スケジュールグループ(業務名_営業時間、または組織に1つだけのもの)から読む。このアプリの構築の本文とそっくり同じ形のスケジュールだけを読み(構築で既存・検証で一致になる)、形の違うもの・業務名の付かない名前・名前の重なるものは読まずに未決事項で知らせる。組織には書き込まない(公開API仕様 GET /api/v2/architect/schedulegroups・/architect/schedules/{id})(tests/org-import-schedules.spec.js)
 - 2026-12-21 データテーブル: このアプリが作った表で、組織の既存の行の値・列(不足・型違い)が設計書と違う時、計画では補足として知らせ(既存の行・列は変更しない)、検証では不一致にする。組織にだけある行・列は参考として計画で知らせる(公開API仕様 GET /api/v2/flows/datatables/{id}/rows?showbrief=false)(tests/datatable-diff.spec.js)
 - 2026-12-20 言語スキル: 設計書に言語スキル(languages)とエージェントの言語スキル(agents[].languages・習熟度)を追加。無い言語スキルだけを作り、付与済みでない言語だけをエージェントに付与し、検証で確かめる(公開API仕様 POST /api/v2/routing/languages・POST /api/v2/users/{id}/routinglanguages)(tests/language-skills.spec.js)
