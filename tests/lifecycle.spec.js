@@ -88,7 +88,8 @@ exports.run = async () => {
     const planText = await page.textContent('#planArea');
     assert(planText.includes('既存(触らない)'), '既存キューは触らない計画');
     assert(planText.includes('会員サポート_着信_営業時間内') && planText.includes('会員サポート_着信_休業日'), '着信フロー3本を作る計画');
-    assert(!planText.includes('手作業'), '電話番号もボットも無いので手作業は無い');
+    // 電話番号もボットも無い。手作業は、構築で設定しないキューの必要スキル(会員_解約: 解約対応)の振り分けだけ
+    assert(planText.includes('キューごとの必要スキルによる振り分け') && planText.includes('会員_解約: 解約対応') && !planText.includes('会員_登録変更:') && !planText.includes('電話番号の購入') && !planText.includes('ボット・AVAを呼び出す'), `手作業はキューの必要スキルの振り分けだけ: ${planText}`);
     await page.click('#runBtn');
     await page.waitForSelector('.modal');
     await page.click('.modal [data-act="ok"]');

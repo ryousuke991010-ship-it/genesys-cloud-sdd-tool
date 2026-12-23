@@ -27,9 +27,16 @@ exports.run = async () => {
         ava: [{ name: 'A', role: 'あなたは親切なアシスタントです', instructions: [], guardrailThreshold: 20 }]
       });
       const issues2 = m.lintSpec(s2).map(i => i.level + ':' + i.text);
-      return { hours: spec.hours[0], issues, after: after.result, open: open.steps, issues2 };
+      const b = await import('./js/sdd/builder.js');
+      const manualQ = b.manualTasks(m.normalizeSpec({ business: { name: 'Q' }, queues: [{ name: '請求', skills: ['請求', '英語'] }, { name: '一般' }] }));
+      const manualNone = b.manualTasks(m.normalizeSpec({ business: { name: 'Q' }, queues: [{ name: '一般' }] }));
+      return { hours: spec.hours[0], issues, after: after.result, open: open.steps, issues2, manualQ, manualNone };
     });
     const has = (t, level = 'error') => r.issues2.some(i => i.startsWith(level + ':') && i.includes(t));
+    // キューの必要スキルは構築で設定しないので、手作業として明示する(黙って無視しない)
+    const mq = r.manualQ.find(x => x.name.includes('必要スキル'));
+    assert(mq && mq.detail.includes('請求: 請求、英語') && !mq.detail.includes('一般:'), `必要スキルのあるキューを手作業に出す: ${JSON.stringify(r.manualQ)}`);
+    assert(!r.manualNone.some(x => x.name.includes('必要スキル')), '必要スキルが無ければ手作業に出さない');
     assert(has('国際形式'), '電話番号の形式');
     assert(has('着信フロー(アナウンスやメニュー)を設計'), 'フロー無しの番号割り当て');
     assert(has('メールアドレスの形式') && has('習熟度は0〜5'), 'エージェントの検査');
