@@ -6,14 +6,17 @@
  *   GET /api/v2/routing/queues          (QueueEntityListing: entities[].name / description, pageCount)
  *   GET /api/v2/architect/schedulegroups (ScheduleGroupEntityListing: entities[].name / timeZone / openSchedules[] / holidaySchedules[] / closedSchedules[])
  *   GET /api/v2/architect/schedules/{id} (Schedule: name / start / end / rrule)
+ *   GET /api/v2/architect/ivrs?name=…    (IVREntityListing: entities[].name / description / dnis[])
+ * 電話番号は、構築で使う名前(業務名_コールルーティング)のコールルーティングのうち、このアプリが作ったもの(説明文に目印)だけから読む。
  * 営業時間・休業日は、このアプリが構築で作る形とそっくり同じもの(設計書に戻して構築の本文を作ると一致するもの)だけを読む。
  * そうすれば読み込んだスケジュールは構築で「既存」になり、検証でも設計どおりと判定される。
  * それ以外の形・IVR・電話番号・キューに必要なスキルは読まず、未決事項として残す。
  * 読み込んだ設定は組織に既にあるので、構築しても「既存(触らない)」となり上書きされない。
  */
-import { gcGet } from '../core/gcApi.js';
+import { gcGet, findByName } from '../core/gcApi.js';
 import { normalizeSpec, DAYS } from './spec.js';
 import { scheduleGroupName, scheduleName, schedulePayload, compareSchedule } from './builder.js';
+import { MANAGED_MARK, callRoutingName } from './flowYaml.js';
 
 const MAX_PAGES = 20; // 1ページ100件 × 20 = 2000件まで(それ以上は読み切れなかったことを未決事項で知らせる)
 
@@ -117,7 +120,38 @@ async function readSchedules(businessName, open, onProgress) {
   if (unprefixed.length) open.push(`スケジュール${listNames(unprefixed)}は名前が「${businessName}_」で始まらないため読み込んでいません(構築するとグループ「${group.name}」の外に別名で作られてしまうため)。必要ならヒアリングで決めてください。`);
   if (dupes.length) open.push(`スケジュール${listNames(dupes)}は、業務名を外した名前が他のスケジュールと同じになるため読み込んでいません。`);
   if (Array.isArray(group.closedSchedules) && group.closedSchedules.length) open.push(`スケジュールグループ「${group.name}」の休止時間(closedSchedules)は読み込んでいません。`);
-  return { timeZone: typeof group.timeZone === 'string' && group.timeZone ? group.timeZone : undefined, hours, holidays };
+  return { timeZone: typeof group.timeZone === 'string' && group.timeZone ? group.timeZone : undefined, hours, holidays, groupId: group.id, named: Boolean(named) };
+}
+
+/**
+ * 電話番号を、構築で使う名前(業務名_コールルーティング)のコールルーティングから読む。
+ * - このアプリが作ったもの(説明文に目印)だけを読む。他で作られた同名のものは構築でも触らないので、番号を設計書に入れない。
+ * - 構築はコールルーティングのスケジュールグループ・時間外の行き先も設計書の内容に置き換えるので、
+ *   そのコールルーティングが今つながっているグループ(業務名_営業時間)から営業時間を読めた時だけ読む(読めないまま構築すると時間外の設定が外れるため)。
+ * - 読めなかった時(権限が無い等)も、他の読み込み結果は残して未決事項で知らせる。
+ */
+async function readNumbers(businessName, sched, open) {
+  const name = callRoutingName({ business: { name: businessName } });
+  let ivr;
+  try {
+    ivr = await findByName('/api/v2/architect/ivrs', name);
+  } catch {
+    open.push(`コールルーティングを読めなかったため(権限が無い等)、電話番号は読み込んでいません。`);
+    return null;
+  }
+  if (!ivr) return null;
+  if (!String(ivr.description || '').includes(MANAGED_MARK)) {
+    open.push(`同名のコールルーティング「${name}」がありますが、このアプリ以外で作られたため電話番号は読み込んでいません(構築でも変更しません)。`);
+    return null;
+  }
+  const numbers = [...new Set((Array.isArray(ivr.dnis) ? ivr.dnis : []).filter(n => typeof n === 'string' && n.trim()).map(n => n.trim()))];
+  if (!numbers.length) return null;
+  if (!sched?.named || !ivr.scheduleGroup?.id || ivr.scheduleGroup.id !== sched.groupId) {
+    open.push(`コールルーティング「${name}」の電話番号は読み込んでいません。つながっているスケジュールグループ(${scheduleGroupName({ business: { name: businessName } })})から営業時間を読めなかったため、このまま構築すると時間外・休業日の設定が外れるおそれがあります。営業時間と電話番号をヒアリングで決めてください。`);
+    return null;
+  }
+  open.push(`電話番号はコールルーティング「${name}」から読み込みました。構築すると、このコールルーティングはこの設計書の着信フローに付け替えられます。IVR(音声メニュー)の内容は読み込んでいないため、ヒアリングで決めてから構築してください。`);
+  return numbers;
 }
 
 /** 組織を読んで設計書の案を作る(書き込みなし) */
@@ -131,9 +165,10 @@ export async function specFromOrg(businessName, onProgress = () => {}) {
   onProgress('営業時間・休業日を読み込み中…');
   const open = [];
   const sched = await readSchedules(businessName, open, onProgress);
-  open.unshift(sched
-    ? 'IVR(音声メニュー)・電話番号は読み込んでいません。ヒアリングで決めてください。'
-    : '営業時間・休業日・IVR(音声メニュー)・電話番号は読み込んでいません。ヒアリングで決めてください。',
+  onProgress('電話番号を読み込み中…');
+  const numbers = await readNumbers(businessName, sched, open);
+  const notRead = [...(sched ? [] : ['営業時間・休業日']), 'IVR(音声メニュー)', ...(numbers ? [] : ['電話番号'])];
+  open.unshift(`${notRead.join('・')}は読み込んでいません。ヒアリングで決めてください。`,
   '各キューに必要なスキルは読み込んでいません。必要ならヒアリングで決めてください。');
   [['スキル', skills], ['後処理コード', wrapups], ['キュー', queues]].forEach(([label, r]) => {
     if (r.truncated) open.push(`${label}が多いため、先頭の${r.items.length}件だけを読み込みました。`);
@@ -148,6 +183,7 @@ export async function specFromOrg(businessName, onProgress = () => {}) {
     skills: uniq(skills.items.map(x => x.name)),
     wrapupCodes: uniq(wrapups.items.map(x => x.name)),
     queues: uniqBy(queues.items).map(q => ({ name: q.name, description: q.description, skills: [] })),
+    ...(numbers ? { callRouting: { numbers } } : {}),
     openQuestions: open
   });
 }

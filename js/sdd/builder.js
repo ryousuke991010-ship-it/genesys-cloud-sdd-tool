@@ -137,6 +137,14 @@ export function manualTasks(spec) {
   if (spec.callRouting.numbers.length) out.push({ name: '電話番号の購入・DIDプールへの登録・回線(トランク)の設定', detail: '組織の契約と電話回線にかかわるため、Genesys Cloudの管理画面で行います。登録済みの番号ならこのアプリがフローに割り当てます。' });
   if (spec.botFlows.length || spec.ava.length) out.push({ name: '着信フロー/メッセージフローからボット・AVAを呼び出す設定', detail: 'ボットフロー・AVAはこのアプリで作成・公開します。電話やチャットの入口から呼び出すアクションは、Architectで「ボットフローを呼び出す」を追加してください(フロー定義の書き方を公式資料で確認でき次第、自動化します)。' });
   if (spec.ivr.menu.some(m => m.digit === '*' || m.digit === '#')) out.push({ name: 'IVRメニューの * / # の選択肢', detail: 'Architectで着信フローに追加してください。' });
+  // キューの必要スキルは、着信フローのACDへの転送で指定するもので、このアプリはまだ設定しない(書き方を公式サンプルで確かめてから自動化する)
+  const needSkills = spec.queues.filter(q => (q.skills || []).length);
+  if (needSkills.length) {
+    out.push({
+      name: 'キューごとの必要スキルによる振り分け',
+      detail: `設計書のキューの必要スキル(${needSkills.map(q => `${q.name}: ${q.skills.join('、')}`).join(' / ')})は、このアプリでは振り分けの条件として設定しません。スキル自体の作成とエージェントへの付与は行います。Architectで着信フローの「ACDへ転送」にスキルを指定してください。`
+    });
+  }
   return out;
 }
 
